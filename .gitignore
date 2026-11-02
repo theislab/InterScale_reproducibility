@@ -157,3 +157,6 @@ figures/
 
 # R stuff
 *.Rhistory
+logs/
+wandb/
+.vscode/
