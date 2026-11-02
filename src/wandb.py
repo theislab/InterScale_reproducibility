@@ -8,14 +8,22 @@ import matplotlib.pyplot as plt
 from statsmodels.nonparametric.smoothers_lowess import lowess
 
 import os
+from pathlib import Path
 
+import torch
 import yaml
 import scanpy as sc
 
-import interscale 
+import interscale
 from yacs.config import CfgNode as CN
 
 from interscale.config import load_config #, config_from_wandb_run
+from interscale.tl.utils import get_model_filename_prefix
+
+# One source of truth for where the sweeps live. `Wandb_evaluation` used to hardcode the pair
+# inline, which meant an analysis loading checkpoints back out of a sweep had to repeat it.
+WANDB_ENTITY = "francesca-drummer"
+WANDB_SWEEP_PROJECT = "InterScale_hyperparameter_sweep"
 
 
 def _mask_cfg(run, key, legacy_key=None):
@@ -70,7 +78,7 @@ class Wandb_evaluation():
         self.classes = classes
         
         api = wandb.Api()
-        self.entity, self.project = "francesca-drummer", "InterScale_hyperparameter_sweep"  
+        self.entity, self.project = WANDB_ENTITY, WANDB_SWEEP_PROJECT
     
         # Get all runs associated with the sweep
         sweep_runs = api.sweep(f"{self.entity}/{self.project}/{self.sweep_id}").runs
@@ -482,6 +490,224 @@ class Wandb_evaluation():
         cfg = config_from_wandb_run(best_run, save_yaml_path=save_path)
         print(f"Config saved to {save_path}")
         return save_path
+
+
+# ----------------------------------------------------------------------------------------------
+# loading a sweep's checkpoints back out of wandb
+# ----------------------------------------------------------------------------------------------
+#
+# `WandbLogger(log_model=True)` in train/_training.py uploads each run's best checkpoint as the
+# artifact `model-<run_id>`, aliased `best`, whose single file is `model.ckpt`. That upload is the
+# only copy that survives the `model.save` directory being cleaned up or moved -- which is what
+# happened to legnini23_revision/seed_stability_{cell,gene}/ -- so an analysis that loads trained
+# models is more reproducible reading them from the sweep than from a path.
+
+# Flat keys a sweep may vary that must NOT be compared against the config an analysis builds:
+# model.save is wherever the training job wrote, which is deliberately not where we read from.
+_UNCHECKED_SWEEP_KEYS = {"model.save"}
+
+# The artifact's one file, and the name CombinedModel.load looks for first in a directory.
+_CKPT_FNAME, _PT_FNAME = "model.ckpt", "model.pt"
+
+
+def _ckpt_to_state_dict_pt(ckpt_dir) -> Path:
+    """Rewrite a downloaded Lightning ``model.ckpt`` as the ``model.pt`` ``model.save()`` writes.
+
+    Both formats keep the weights under ``SAVE_KEYS.MODEL_STATE_DICT_KEY`` ("state_dict"), so
+    this changes nothing about the model -- it only drops the trainer bookkeeping Lightning
+    stores alongside it. That matters because torch >= 2.6 defaults ``torch.load`` to
+    ``weights_only=True``: a file holding nothing but tensors still loads, while the Lightning
+    checkpoint raises
+
+        UnpicklingError: Unsupported global: GLOBAL numpy._core.multiarray.scalar
+
+    on the numpy scalars in that bookkeeping. ``CombinedModel.load`` does its own ``torch.load``
+    and cannot be told otherwise, so the conversion happens here instead -- once per run,
+    cached next to the download, which also fixes the artifacts downloaded by earlier notebooks.
+
+    ``weights_only=False`` unpickles arbitrary objects. It is used on exactly one file: a
+    checkpoint our own training runs uploaded to our own wandb project.
+    """
+    ckpt_dir = Path(ckpt_dir)
+    pt_path, ckpt_path = ckpt_dir / _PT_FNAME, ckpt_dir / _CKPT_FNAME
+
+    if pt_path.exists():
+        return pt_path
+    if not ckpt_path.exists():
+        raise FileNotFoundError(
+            f"artifact at {ckpt_dir} holds neither {_PT_FNAME} nor {_CKPT_FNAME}"
+        )
+
+    checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    # Written via a temporary name: a half-written model.pt would be cached and then fail every
+    # later run with a torch deserialisation error instead of re-converting.
+    tmp_path = pt_path.with_name(_PT_FNAME + ".partial")
+    torch.save({"state_dict": checkpoint["state_dict"]}, tmp_path)
+    tmp_path.replace(pt_path)
+    print(f"converted {ckpt_path.name} -> {pt_path}")
+    return pt_path
+
+
+def _cfg_lookup(cfg, dotted: str):
+    """``(value, found)`` for a dotted key in a yacs config, without raising on a missing node."""
+    node = cfg
+    for part in dotted.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return None, False
+        node = node[part]
+    return node, True
+
+
+def assert_cfg_matches_run(cfg, run, local_component: bool = True, global_component: bool = True):
+    """Raise unless ``cfg`` is the config this wandb run trained with.
+
+    Loading off disk, the checkpoint FILENAME carried the dataset, task and seed, so a config
+    that did not describe the checkpoint picked the wrong file or no file at all. Every artifact
+    is called ``model.ckpt``, so that check is gone: the run id is the only thing tying a
+    checkpoint to a seed, and a seed -> run_id mix-up would load silently.
+
+    Two things are compared:
+
+    * ``run.summary["checkpoint_prefix"]`` -- written by ``main_sweep.py`` *after*
+      ``apply_sweep_config``, so it is the trial's own
+      ``dataset.name``/task/level/seed/components/dual_decoder. Absent on sweeps that predate
+      that summary key, in which case it is skipped.
+    * every FLAT dotted key in ``run.config``, i.e. exactly the parameters the sweep varied.
+      This is what catches a pinned value that the analysis config failed to reapply --
+      ``dataset.mask_percentage`` 0.25 against the task file's 0.5, say, which changes no tensor
+      shape and so would otherwise load happily and mislabel the result.
+
+    The nested ``run.config`` blob is NOT usable for this: ``wandb.init(config=cfg)`` runs before
+    ``apply_sweep_config``, so it is the base config for every trial of the sweep.
+    """
+    expected_prefix = run.summary.get("checkpoint_prefix")
+    actual_prefix = get_model_filename_prefix(cfg, local_component, global_component)
+    if expected_prefix and expected_prefix != actual_prefix:
+        raise ValueError(
+            f"cfg does not describe run {run.id}: it builds checkpoint prefix\n"
+            f"  {actual_prefix}\nbut that run wrote\n  {expected_prefix}\n"
+            f"Check dataset/task and optim.seed."
+        )
+
+    mismatched = []
+    for key, trial_value in run.config.items():
+        if "." not in key or key in _UNCHECKED_SWEEP_KEYS:
+            continue
+        cfg_value, found = _cfg_lookup(cfg, key)
+        if found and cfg_value != trial_value:
+            mismatched.append(
+                f"  {key}: cfg has {cfg_value!r}, run {run.id} trained with {trial_value!r}"
+            )
+    if mismatched:
+        raise ValueError(
+            "cfg does not match the sweep parameters run "
+            f"{run.id} trained with:\n" + "\n".join(mismatched)
+        )
+
+
+def sweep_checkpoint_loader(
+    sweep_id: str,
+    artifact_dir,
+    *,
+    run_ids=None,
+    entity: str = WANDB_ENTITY,
+    project: str = WANDB_SWEEP_PROJECT,
+    alias: str = "best",
+    verify: bool = True,
+    api=None,
+):
+    """``(adata, cfg, seed) -> CombinedModel`` loader reading a seed sweep's checkpoints from wandb.
+
+    Drop-in for the ``load_model=`` hook of
+    :func:`src.decoder_stability.run_seed_inference`, replacing a local ``models_dir``.
+
+    Parameters
+    ----------
+    sweep_id
+        The sweep whose runs hold the checkpoints, e.g. ``"ze40fzaz"``.
+    artifact_dir
+        Download cache, one subdirectory per run id -- the layout already under
+        ``<project>/wandb_artifacts/``. wandb skips a file whose digest already matches, so
+        re-running costs an API call per seed, not a download.
+    run_ids
+        ``{seed: run_id}``. Resolved from the sweep when omitted; pass
+        ``dict(zip(sweep_df["seed"].astype(int), sweep_df["id"]))`` to reuse a
+        :class:`Wandb_evaluation` dataframe instead of querying twice.
+    alias
+        Artifact alias. ``"best"`` is the checkpoint ``train()`` restored before
+        ``trainer.validate()``, i.e. the one whose metrics the sweep reports.
+    verify
+        Check each ``cfg`` against its run before loading; see :func:`assert_cfg_matches_run`.
+
+    Notes
+    -----
+    The seed is read off the FLAT ``run.config["optim.seed"]``. The nested copy is the base
+    config for every trial (seed 44 throughout, on these sweeps) because ``wandb.init`` runs
+    before ``apply_sweep_config``.
+    """
+    api = api or wandb.Api(timeout=60)
+    artifact_dir = Path(artifact_dir)
+
+    if run_ids is None:
+        resolved = {}
+        for run in api.sweep(f"{entity}/{project}/{sweep_id}").runs:
+            if run.state != "finished":
+                continue
+            seed = run.config.get("optim.seed")
+            if seed is None:
+                raise ValueError(
+                    f"run {run.id} of sweep {sweep_id} has no flat 'optim.seed'; it is not a "
+                    f"seed sweep, so pass run_ids={{seed: run_id}} explicitly"
+                )
+            if int(seed) in resolved:
+                raise ValueError(
+                    f"sweep {sweep_id} has two finished runs for seed {seed} "
+                    f"({resolved[int(seed)]}, {run.id}); pass run_ids= to say which to use"
+                )
+            resolved[int(seed)] = run.id
+        run_ids = resolved
+    else:
+        run_ids = {int(seed): run_id for seed, run_id in run_ids.items()}
+
+    if not run_ids:
+        raise ValueError(f"sweep {entity}/{project}/{sweep_id} has no finished runs")
+    print(
+        f"sweep {sweep_id}: "
+        + ", ".join(f"seed {seed} -> {run_id}" for seed, run_id in sorted(run_ids.items()))
+    )
+
+    def load_from_sweep(adata, cfg, seed):
+        seed = int(seed)
+        if seed not in run_ids:
+            raise KeyError(
+                f"sweep {sweep_id} has no finished run for seed {seed}; it has {sorted(run_ids)}"
+            )
+        run_id = run_ids[seed]
+
+        if verify:
+            assert_cfg_matches_run(cfg, api.run(f"{entity}/{project}/{run_id}"))
+
+        artifact = api.artifact(f"{entity}/{project}/model-{run_id}:{alias}", type="model")
+        ckpt_dir = artifact.download(root=str(artifact_dir / run_id))
+        _ckpt_to_state_dict_pt(ckpt_dir)
+
+        # model_name="" makes load() look for <dir>/model.pt, which is the file the conversion
+        # above just wrote. load() is a classmethod: it builds the model itself. It raises on a
+        # state-dict mismatch rather than leaving the unmatched tensors randomly initialised, so
+        # a cfg that does not describe the checkpoint cannot pass silently.
+        return interscale.model.CombinedModel.load(
+            dir_path=ckpt_dir,
+            adata=adata,
+            cfg=cfg,
+            model_name="",
+            local_component=True,
+            global_component=True,
+        )
+
+    # Exposed so a notebook can print or assert on the mapping it is about to load.
+    load_from_sweep.run_ids = dict(run_ids)
+    return load_from_sweep
+
 
 def set_plot_configs(BASE_DIR_REPO):
     # Load config

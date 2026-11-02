@@ -24,6 +24,8 @@ comparison      :func:`plot_membership`, :func:`intersection_by_k`,
                 :func:`plot_intersection_by_k`, :func:`tail_prob_by_k`,
                 :func:`plot_tail_prob_by_k`, :func:`overlap_matrix`,
                 :func:`local_global_split`
+dim vs. gene    :func:`dim_embedding_adata`, :func:`dim_names`, :func:`parse_dim_names`,
+                :func:`top_genes_per_dim`, :func:`plot_dim_gene_spatial`
 """
 
 from __future__ import annotations
@@ -64,6 +66,11 @@ __all__ = [
     "plot_tail_prob_by_k",
     "overlap_matrix",
     "local_global_split",
+    "dim_embedding_adata",
+    "dim_names",
+    "parse_dim_names",
+    "top_genes_per_dim",
+    "plot_dim_gene_spatial",
     "expected_intersection",
     "intersection_tail_probability",
     "GROUP_COLORS",
@@ -241,9 +248,10 @@ def run_seed_inference(
     adata,
     seeds: Sequence[int],
     cfg_for,
-    models_dir: str | Path,
+    models_dir: str | Path | None,
     results_dir: str | Path,
     *,
+    load_model=None,
     y_true: np.ndarray | None = None,
     layer_key: str | None = None,
     repro_seed: int | None = None,
@@ -265,6 +273,17 @@ def run_seed_inference(
     ----------
     cfg_for
         ``seed -> cfg`` callable, normally ``functools.partial`` over :func:`build_cfg`.
+    models_dir
+        Directory holding the checkpoints, read by the default loader. Pass ``None`` together
+        with ``load_model`` when the models do not come from a local directory.
+    load_model
+        ``(adata, cfg, seed) -> model`` callable, overriding the default
+        ``CombinedModel.load(models_dir, ...)``. Use
+        :func:`src.wandb.sweep_checkpoint_loader` to read the checkpoints out of the sweep's
+        wandb artifacts instead of off disk -- which is the only route left once a run's
+        ``model.save`` directory has been cleaned up. ``_setup_anndata`` and
+        :func:`set_full_reproducibility` have already run when it is called, so a loader only
+        has to produce the model.
     y_true
         Dense ground truth, ``(n_cells, n_genes)``. Computed from ``layer_key`` when omitted.
     layer_key
@@ -279,7 +298,10 @@ def run_seed_inference(
         Pop ``obsm["_attn_matrix"]`` after each seed. It is (n_cells x max_seq_len) float32 --
         ~750 MB on legnini23, ~2.5 GB on melton25 -- and unused by anything downstream here.
     """
-    models_dir, results_dir = Path(models_dir), Path(results_dir)
+    if load_model is None and models_dir is None:
+        raise ValueError("pass either models_dir or a load_model callable")
+    models_dir = Path(models_dir) if models_dir is not None else None
+    results_dir = Path(results_dir)
     results_dir.mkdir(parents=True, exist_ok=True)
 
     if y_true is None:
@@ -303,16 +325,19 @@ def run_seed_inference(
         )
         set_full_reproducibility(cfg.optim.seed if repro_seed is None else repro_seed)
 
-        # model_name is left at None so the filename comes from cfg via
-        # get_model_filename_prefix, i.e.
-        # dual_<dataset>_regr_node_<seed>_GCN_self-attn-transformer_model.pt. load() is a
-        # classmethod that builds the model itself; note it uses strict=False, so read the
-        # missing/unexpected-key warnings it prints -- a silent mismatch is a garbage model,
-        # which is exactly what happens if a hyperparameter block the sweep pinned (melton25's
-        # n_embed=128) is not reapplied in build_cfg.
-        models[seed] = interscale.model.CombinedModel.load(
-            str(models_dir), adata, cfg, local_component=True, global_component=True
-        )
+        if load_model is not None:
+            models[seed] = load_model(adata, cfg, seed)
+        else:
+            # model_name is left at None so the filename comes from cfg via
+            # get_model_filename_prefix, i.e.
+            # dual_<dataset>_regr_node_<seed>_GCN_self-attn-transformer_model.pt. load() is a
+            # classmethod that builds the model itself; note it uses strict=False, so read the
+            # missing/unexpected-key warnings it prints -- a silent mismatch is a garbage model,
+            # which is exactly what happens if a hyperparameter block the sweep pinned (melton25's
+            # n_embed=128) is not reapplied in build_cfg.
+            models[seed] = interscale.model.CombinedModel.load(
+                str(models_dir), adata, cfg, local_component=True, global_component=True
+            )
 
         adata = models[seed].get_model_output(adata, prefix=f"{seed}")
         if drop_attn:
@@ -810,3 +835,314 @@ def local_global_split(df_local: pd.DataFrame, df_global: pd.DataFrame) -> dict:
         "unique_local": local_genes.difference(global_genes).tolist(),
         "unique_global": global_genes.difference(local_genes).tolist(),
     }
+
+
+# ------------------------------------------------------------------------------------------
+# dimension <-> gene, side by side in space
+# ------------------------------------------------------------------------------------------
+
+
+def dim_embedding_adata(
+    adata,
+    seed,
+    *,
+    components: Sequence[str] = ("local", "global"),
+    spatial_key: str = "spatial",
+    obs_keys: Sequence[str] | None = None,
+):
+    """An AnnData whose "genes" are the embedding dimensions, for the Moran scale analysis.
+
+    ``interscale.tl.moran_scale`` ranks *features*, so comparing dimensions against genes on
+    the same footing means handing it an AnnData whose columns are the latent dimensions.
+
+    .. warning::
+       The columns are named ``dim_{which}_{i}`` with **i the 0-based latent index** -- the
+       same index ``collect_gene_sets`` reports in ``dims_used`` and the same index
+       :func:`get_genes_dim` writes as a column label. Building the names with
+       ``range(1, n_embed + 1)`` instead (what this notebook did inline) shifts every name by
+       one, so ``dim_local_5`` then carries dimension 4's values while the gene set looked up
+       for "dim 5" is dimension 5's -- a silent off-by-one between the Moran ranking and the
+       loadings, and ``dim_*_0`` is missing from the object entirely.
+
+    Parameters
+    ----------
+    adata
+        Carries ``obsm[f"{seed}_{which}_emb"]`` for each component, i.e.
+        :func:`run_seed_inference` has run.
+    obs_keys
+        Columns of ``adata.obs`` to carry over. ``None`` (default) copies all of them, which is
+        what lets the result be subset by condition / sample afterwards.
+    """
+    import anndata as ad
+
+    blocks, names, kinds = [], [], []
+    for which in components:
+        key = f"{seed}_{which}_emb"
+        if key not in adata.obsm:
+            raise KeyError(f"{key!r} not in adata.obsm -- run run_seed_inference for seed {seed} first")
+        X = np.asarray(adata.obsm[key], dtype=float)
+        blocks.append(X)
+        names += [f"dim_{which}_{i}" for i in range(X.shape[1])]
+        kinds += [which] * X.shape[1]
+
+    obs = adata.obs.copy() if obs_keys is None else adata.obs[list(obs_keys)].copy()
+    emb = ad.AnnData(X=np.hstack(blocks), obs=obs)
+    emb.var_names = names
+    emb.var["emb_type"] = kinds
+    emb.obsm["spatial"] = np.asarray(adata.obsm[spatial_key]).copy()
+    if "spatial" in adata.uns:
+        emb.uns["spatial"] = adata.uns["spatial"]
+    return emb
+
+
+def dim_names(which: str, dims: Iterable[int]) -> list[str]:
+    """``dims_used[which][seed]`` -> the feature names :func:`dim_embedding_adata` gives them."""
+    return [f"dim_{which}_{int(d)}" for d in dims]
+
+
+def parse_dim_names(names: Iterable[str]) -> list[tuple[str, int]]:
+    """``["dim_local_3", ...]`` -> ``[("local", 3), ...]``, the form the plot below takes."""
+    out = []
+    for name in names:
+        parts = str(name).split("_")
+        if len(parts) != 3 or parts[0] != "dim" or parts[1] not in ("local", "global"):
+            raise ValueError(f"{name!r} is not a dim_{{local,global}}_{{i}} name")
+        out.append((parts[1], int(parts[2])))
+    return out
+
+
+def top_genes_per_dim(df: pd.DataFrame, dim: int, n_top: int = 3) -> pd.Series:
+    """The ``n_top`` genes of one dimension, strongest |score| first, signs kept.
+
+    ``df`` is one seed's frame from :func:`collect_gene_sets` (gene x dim, signed scores,
+    columns labelled ``str(dim)``). Its index is the *union* over the selected dimensions, so
+    ranking a single column reproduces exactly the per-dimension top-n that
+    :func:`get_genes_dim` selected -- provided ``n_top`` here is no larger than the ``n_top``
+    that built the frame. Ask for more and you get the next genes in that column's ranking,
+    which were selected for some *other* dimension.
+    """
+    col = str(int(dim))
+    if col not in df.columns:
+        raise KeyError(
+            f"dim {col} is not a column of the gene-set frame (columns {list(df.columns)}). "
+            "Re-run collect_gene_sets with dims that include it."
+        )
+    s = df[col].dropna()
+    s = s.loc[s.abs().sort_values(ascending=False, kind="stable").index]
+    return s.iloc[:n_top]
+
+
+def _spatial_panel(ax, coords, values, *, cmap, center, pct, size, cbar):
+    """One spatial scatter, oriented like ``sq.pl.spatial_scatter(shape=None)``."""
+    v = np.asarray(values, dtype=float).ravel()
+    finite = v[np.isfinite(v)]
+    if finite.size == 0:
+        raise ValueError("nothing finite to plot")
+
+    if center:
+        # Signed quantity (an embedding dimension): symmetric limits, so the colour zero is the
+        # value zero and the two signs are comparable.
+        hi = float(np.nanpercentile(np.abs(finite), pct)) or float(np.abs(finite).max())
+        vmin, vmax = -hi, hi
+        order = np.argsort(np.abs(v), kind="stable")  # strongest cells drawn last, not hidden
+    else:
+        vmin = 0.0 if finite.min() >= 0 else float(np.nanpercentile(finite, 100 - pct))
+        vmax = float(np.nanpercentile(finite, pct))
+        order = np.argsort(v, kind="stable")
+    if not np.isfinite(vmax) or vmax <= vmin:
+        vmax = vmin + 1e-9
+
+    sc = ax.scatter(
+        coords[order, 0], coords[order, 1], c=v[order],
+        cmap=cmap, vmin=vmin, vmax=vmax, s=size, linewidths=0, rasterized=True,
+    )
+    ax.set_aspect("equal")
+    ax.set_axis_off()
+    ax.invert_yaxis()
+    if cbar:
+        cb = ax.figure.colorbar(sc, ax=ax, fraction=0.045, pad=0.01, aspect=22)
+        cb.set_ticks([vmin, vmax])
+        cb.ax.set_yticklabels([f"{vmin:.1f}", f"{vmax:.1f}"], fontsize=6)
+        cb.outline.set_visible(False)
+    return sc
+
+
+def plot_dim_gene_spatial(
+    adata,
+    panels,
+    dfs: Mapping[str, pd.DataFrame],
+    seed,
+    *,
+    n_genes: int = 3,
+    layer_key: str = "log1p_norm",
+    sample: str | None = None,
+    sample_key: str = "sample",
+    spatial_key: str = "spatial",
+    stats: pd.DataFrame | None = None,
+    dim_cmap: str = "RdBu_r",
+    gene_cmap: str = "viridis",
+    pct: float = 99.0,
+    size: float = 3.0,
+    panel_size: float = 2.1,
+    cbar: bool = True,
+    title: str | None = None,
+    caption: bool = True,
+    save=None,
+):
+    """Each dimension's spatial pattern beside the spatial pattern of its top-loading genes.
+
+    One row per dimension: the leftmost panel colours every cell by that latent dimension, the
+    ``n_genes`` panels to its right colour the same cells by the genes
+    :func:`collect_gene_sets` put at the top of that dimension's loadings. The point is the
+    eyeball comparison -- a dimension the Moran analysis calls *global* should look smoother
+    than its genes if the model is smoothing, and should look like them if it is not -- so each
+    gene panel also carries the Pearson r between the gene and the dimension over the cells
+    plotted. The r is the number the picture is a sanity check on; read them together.
+
+    Parameters
+    ----------
+    panels
+        Rows, in order, as ``("local", 3)`` pairs or as ``dim_local_3`` names (see
+        :func:`parse_dim_names`) -- e.g. the output of ``interscale.pl.top_local_global``.
+    dfs
+        ``{"local": df_local, "global": df_global}`` for **this** seed, from
+        :func:`collect_gene_sets`.
+    seed
+        Picks the embeddings, ``adata.obsm[f"{seed}_{which}_emb"]``. Must be the seed the
+        frames in ``dfs`` were built from, or the genes belong to a different model's
+        dimensions than the ones drawn.
+    sample
+        One slide, as a value of ``adata.obs[sample_key]``. ``None`` plots every cell in
+        ``adata``, which overlays all slides on one pair of axes -- rarely what you want.
+    stats
+        ``adata.uns["moran_scale"]["stats"]`` (any frame with a ``feature`` column). The row
+        label then carries the dimension's ``local_index`` and its mean Moran's I over the
+        scales (``auc_norm``), which is what makes the figure readable next to the Moran
+        curves. The features there are named ``dim_{which}_{i}``, i.e. the object
+        :func:`dim_embedding_adata` builds; a dimension not found is simply left unlabelled.
+    pct
+        Percentile for the colour limits, as a guard against single-cell outliers flattening a
+        panel. Gene panels are clipped at ``[0, p{pct}]``, dimension panels at
+        ``[-p{pct}(|z|), +p{pct}(|z|)]``.
+
+    Returns
+    -------
+    ``(fig, table)``, where ``table`` has one row per drawn gene with its loading score and its
+    correlation with the dimension.
+    """
+    rows = parse_dim_names(panels) if all(isinstance(p, str) for p in panels) else [
+        (str(w), int(d)) for w, d in panels
+    ]
+    if not rows:
+        raise ValueError("no panels to plot")
+    missing = {w for w, _ in rows} - set(dfs)
+    if missing:
+        raise KeyError(f"dfs has no frame for {sorted(missing)} (keys {sorted(dfs)})")
+
+    view = adata if sample is None else adata[adata.obs[sample_key].astype(str) == str(sample)]
+    if view.n_obs == 0:
+        raise ValueError(f"no cells with {sample_key} == {sample!r}")
+    coords = np.asarray(view.obsm[spatial_key], dtype=float)[:, :2]
+
+    X = view.layers[layer_key] if layer_key is not None else view.X
+    # The same layer over EVERY cell, for the gene SD that turns `loading` back into a
+    # standardized loading. `view` is one slide; the loadings were not fitted on one slide.
+    X_all = adata.layers[layer_key] if layer_key is not None else adata.X
+    stats_idx = None if stats is None else stats.set_index("feature")
+
+    n_cols = 1 + n_genes
+    fig, axes = plt.subplots(
+        len(rows), n_cols,
+        figsize=(n_cols * panel_size * (1.18 if cbar else 1.0), len(rows) * panel_size),
+        squeeze=False,
+    )
+
+    records = []
+    for r, (which, dim) in enumerate(rows):
+        emb_key = f"{seed}_{which}_emb"
+        if emb_key not in view.obsm:
+            raise KeyError(f"{emb_key!r} not in adata.obsm")
+        Z = np.asarray(view.obsm[emb_key], dtype=float)
+        if dim >= Z.shape[1]:
+            raise IndexError(f"dim {dim} out of range for {emb_key} with {Z.shape[1]} dimensions")
+        z = Z[:, dim]
+
+        ax = axes[r, 0]
+        _spatial_panel(ax, coords, z, cmap=dim_cmap, center=True, pct=pct, size=size, cbar=cbar)
+        ax.set_title(f"{which} dim {dim}", fontsize=9, color=GROUP_COLORS.get(which, "black"))
+
+        label = f"{which}\ndim {dim}"
+        if stats_idx is not None:
+            name = f"dim_{which}_{dim}"
+            if name in stats_idx.index:
+                row = stats_idx.loc[name]
+                # auc_norm, not auc: the AUC divided by the integration range, i.e. the mean
+                # Moran's I over the scales. That is the quantity comparable between features,
+                # which is the whole point of putting a dimension next to its genes. `auc` is
+                # only the fallback for a stats frame that predates it.
+                mean_I = row["auc_norm"] if "auc_norm" in row else row["auc"]
+                label += f"\nlocal idx {row['local_index']:+.3f}\nmean Moran I {mean_I:.3f}"
+        ax.text(-0.06, 0.5, label, transform=ax.transAxes, ha="right", va="center", fontsize=7)
+
+        top = top_genes_per_dim(dfs[which], dim, n_genes)
+        for c in range(n_genes):
+            axg = axes[r, c + 1]
+            if c >= len(top):
+                axg.set_axis_off()
+                continue
+            gene, score = top.index[c], float(top.iloc[c])
+            if gene not in view.var_names:
+                raise KeyError(f"gene {gene!r} from the {which} gene set is not in adata.var_names")
+            col = view.var_names.get_loc(gene)
+            x = X[:, col]
+            x = np.asarray(x.todense() if issparse(x) else x, dtype=float).ravel()
+            x_full = X_all[:, col]
+            x_full = np.asarray(x_full.todense() if issparse(x_full) else x_full, dtype=float).ravel()
+
+            ok = np.isfinite(x) & np.isfinite(z)
+            r_pearson = (
+                float(np.corrcoef(x[ok], z[ok])[0, 1])
+                if ok.sum() > 2 and x[ok].std() > 0 and z[ok].std() > 0
+                else np.nan
+            )
+            _spatial_panel(axg, coords, x, cmap=gene_cmap, center=False, pct=pct, size=size, cbar=cbar)
+            # Two independent numbers, NOT an expression. The separator used to be a middle
+            # dot, which reads as multiplication -- "load -0.18 * r +0.19" is how it was first
+            # read back. A pipe cannot be mistaken for an operator.
+            axg.set_title(f"{gene}\nload {score:+.2f}  |  r {r_pearson:+.2f}", fontsize=8)
+            # `loading` is in expression units and `pearson_r` is dimensionless, so the two
+            # cannot be compared as printed. Dividing the loading by the gene's SD undoes the
+            # `loading_x_sd` weighting and returns the STANDARDIZED loading -- SDs of the gene
+            # per SD of the dimension, which is the same currency as r. Read those two
+            # side by side: equal size and opposite sign is a partial-vs-marginal conflict,
+            # not a rounding artefact. The SD is taken over all of `adata`, the cells the
+            # loadings were fitted on, not over the slide drawn.
+            sd_gene = float(np.nanstd(x_full, ddof=1)) if x_full.size > 1 else np.nan
+            records.append(
+                {"which": which, "dim": dim, "rank": c + 1, "gene": gene,
+                 "loading": score, "pearson_r": r_pearson,
+                 "gene_sd": sd_gene,
+                 "loading_std": score / sd_gene if sd_gene and np.isfinite(sd_gene) else np.nan}
+            )
+
+    head = title or (
+        f"seed {seed}: embedding dimension vs. its top-{n_genes} genes"
+        + (f" -- slide {sample}" if sample is not None else "")
+    )
+    fig.suptitle(head, fontsize=10)
+    # Four numbers appear on this figure and not one of them is self-explanatory, so say what
+    # they are on the figure itself rather than in a notebook cell nobody exports.
+    if caption:
+        fig.text(
+            0.5, 0.004,
+            "load = W[gene, dim] x SD(dim): change in the gene's PREDICTED log1p_norm expression per 1 SD of the "
+            "dimension, from this decoder alone (a partial effect -- other dimensions also write to the gene).\n"
+            "r = Pearson correlation between the gene's MEASURED expression and the dimension, over the cells "
+            "drawn here. local idx = slope_local - slope_global of the Moran curve (>0 local, <0 tissue-scale); "
+            "mean Moran I = its mean over k.",
+            ha="center", va="bottom", fontsize=6.5, color="#52514e", linespacing=1.5,
+        )
+    fig.tight_layout(rect=(0.02, 0.035 if caption else 0, 1, 0.97))
+    if save is not None:
+        fig.savefig(save, bbox_inches="tight", dpi=300)
+    return fig, pd.DataFrame(records)
