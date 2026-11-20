@@ -1,0 +1,60 @@
+{
+  "figure_id": "melton25/interaction_flow",
+  "written_at": "2026-11-03T08:22:12+00:00",
+  "repo": {
+    "path": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/InterScale_reproducibility",
+    "git_sha": "268d4fb"
+  },
+  "interscale": {
+    "path": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/interscale",
+    "git_sha": "4363aea"
+  },
+  "registry": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/interscale/config_files/registry.yaml",
+  "style_config": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/InterScale_reproducibility/figures/config.yml",
+  "datasets": {
+    "melton25": "/lustre/groups/ml01/projects/2024_spatial_long_range_GT_francesca.drummer/data/melton25_pp.h5ad"
+  },
+  "params": {
+    "window_key": "sliding_window_square",
+    "sample_key": "slide_fov",
+    "condition_key": "condition",
+    "cell_type_col": "cell_type_coarse",
+    "arm": "cell",
+    "seeds": [
+      40,
+      41,
+      42,
+      43,
+      44
+    ],
+    "metrics": {
+      "information_flow": false,
+      "net_flow": true
+    },
+    "reference_model": [
+      "cell",
+      40
+    ]
+  },
+  "arms": {
+    "cell": {
+      "id": "p5q4yr1n",
+      "entity": "francesca-drummer",
+      "project": "InterScale_hyperparameter_sweep",
+      "dataset": "melton25",
+      "task": "node_reg",
+      "model_type": "CombinedModel",
+      "run_ids": {
+        "40": "rn19heyd",
+        "41": "ab2i0w2b",
+        "42": "5hohh8ju",
+        "43": "05l7bpsq",
+        "44": "d9sv77e7"
+      },
+      "h5ad": "/lustre/groups/ml01/projects/2024_spatial_long_range_GT_francesca.drummer/data/melton25_pp.h5ad",
+      "artifact_dir": "/lustre/groups/ml01/projects/2024_spatial_long_range_GT_francesca.drummer/wandb_artifacts",
+      "alias": "best",
+      "registry": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/interscale/config_files/registry.yaml"
+    }
+  }
+}

@@ -1,0 +1,273 @@
+---
+title: "Gene rank analysis"
+subtitle: "Legnini et al. 2023, SHH condition"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    embed-resources: true
+    fig-format: png
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+jupyter: interscale
+---
+
+## Dependencies
+
+- the trained model `config_files/models.yml` names for `legnini23` (one sweep id, one seed)
+
+## Output
+
+- Gene rank analysis plot
+
+# Local and global gene loadings
+
+## Imports
+
+```{python}
+#| label: setup
+import sys
+from pathlib import Path
+
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+
+HERE = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd().resolve()
+# Walk up to the repo root instead of writing it out, so the notebook runs from its own
+# folder or from the repo root.
+REPO = next(p for p in (HERE, *HERE.parents) if (p / "src" / "configs" / "repro_config.py").is_file())
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))  # the ROOT, never REPO/"src" -- src/wandb.py shadows real wandb
+
+import gseapy as gp
+import pandas as pd
+import scanpy as sc
+import squidpy as sq
+
+import interscale as isc
+from interscale.evaluation import calculate_gene_ranks
+from interscale.pl import gene_ranks
+
+from src import load, load_sweep_models
+from src.decoder_stability import (
+    dim_embedding_adata,
+    dim_names,
+    local_global_split,
+    parse_dim_names,
+    plot_dim_top_genes_spatial,
+)
+from src.figure_style import INK_2  # the repo's neutral grey for figure furniture
+from src.gene_programs import plot_term_bars, top_terms
+
+```
+
+```{python}
+FIG_ID = "F3_legnini_analysis"
+DATA = "legnini23"
+TASK = "node_reg"  # cell-masking arm
+
+cfg = load(start=REPO)
+st = cfg.style             # applies figures/config.yml's rcParams: dpi, font, sizes, colors
+out = cfg.fig_dir(FIG_ID)  # figures/F3_legnini_analysis/
+data_cols = cfg.data(DATA)
+model_info = cfg.model(DATA)  # config_files/models.yml: the one checkpoint F3 is drawn from
+SEED = int(model_info["seed"])
+```
+
+## Load the model and the data
+
+```{python}
+#| label: load
+sweep = load_sweep_models(DATA, TASK, model_info["wandb_id"], seeds=[SEED])
+adata = sweep.read_adata()
+adata, model = sweep.run_inference(adata, SEED, prefix=f"{SEED}")
+print(sweep)  # the h5ad and the run id these panels are drawn from
+```
+
+Rank the genes by the metric this checkpoint was selected on. `calculate_gene_ranks` names its
+per-gene metrics after the validation metrics logged in training, so the only translation needed
+is dropping the `val_` and `masked_` prefixes.
+
+```{python}
+#| label: metric
+# Not exported from interscale.evaluation yet: ("r2", "pearson_corr", "concordance_corr",
+# "cosine_similarity").
+from interscale.evaluation._gene_rank_analysis import GENE_RANK_METRICS
+
+trial = sweep.cfg_for(SEED)
+monitor = trial.optim.monitor
+
+# val_r2 and val_masked_r2 score the same quantity on different entries, so both map to "r2".
+base = monitor.split("_", 1)[1].removeprefix("masked_")
+if base not in GENE_RANK_METRICS:
+    raise ValueError(
+        f"the checkpoint was selected on {monitor}, which has no per-gene form. "
+        f"Set GENE_METRIC by hand to one of {GENE_RANK_METRICS}."
+    )
+GENE_METRIC = base
+print(f"selected on {monitor} -> ranking genes by {GENE_METRIC}")
+```
+
+## Leiden clustering of the embeddings
+
+Each embedding is clustered on its own, so cluster 3 of the local embedding and cluster 3 of the
+global one are unrelated. Clustering uses all 17 samples; only the two example slides are drawn.
+
+```{python}
+#| label: leiden
+
+extra_pylibs = str(cfg.path("extra_pylibs"))
+if extra_pylibs not in sys.path:
+    sys.path.append(extra_pylibs)
+
+LEIDEN_RESOLUTION = {"local": 1.0, "global": 0.5}
+N_NEIGHBORS = {"local": 16, "global": 128}
+EMBEDDINGS = {"local": f"{SEED}_local_emb", "global": f"{SEED}_global_emb"}
+
+for which, rep in EMBEDDINGS.items():
+    sc.pp.neighbors(adata, use_rep=rep, n_neighbors=N_NEIGHBORS[which], key_added=f"nn_{which}")
+    sc.tl.leiden(
+        adata,
+        resolution=LEIDEN_RESOLUTION[which],
+        neighbors_key=f"nn_{which}",
+        key_added=f"leiden_{which}",
+        flavor="igraph",  # leidenalg is the deprecated flavour as of scanpy 1.10
+        n_iterations=2,
+        directed=False,
+        random_state=SEED,
+    )
+    print(f"{which}: {adata.obs[f'leiden_{which}'].cat.categories.size} clusters")
+```
+
+```{python}
+#| label: leiden-spatial
+SPOT_SIZE = 10  # marker size for these two slides; not an analysis parameter
+
+# figures/config.yml spells this slide's key `SSH`; the condition column says `SHH`.
+slides = {"Ctrl": cfg.slides(DATA)["Ctrl"], "SHH": cfg.slides(DATA)["SSH"]}
+sample_key = data_cols["sample_key"]
+wheel = [mpl.colors.to_hex(c) for c in mpl.colormaps[st.palette("categorical")].colors]
+
+fig, axes = plt.subplots(2, 2, figsize=(11, 10))
+for row, which in enumerate(EMBEDDINGS):
+    key = f"leiden_{which}"
+    n_clusters = adata.obs[key].cat.categories.size
+    # One colour per cluster, cycled when there are more clusters than the palette has colours.
+    adata.uns[f"{key}_colors"] = [wheel[i % len(wheel)] for i in range(n_clusters)]
+    for col, (condition, slide) in enumerate(slides.items()):
+        sq.pl.spatial_scatter(
+            adata,
+            library_key=sample_key,
+            library_id=slide,
+            color=key,
+            shape=None,
+            size=SPOT_SIZE,
+            frameon=False,
+            title=f"{which} embedding - {condition} ({slide})",
+            # Both panels of a row share one clustering, so only the right one carries a legend.
+            legend_loc="right margin" if col == len(slides) - 1 else None,
+            fig=fig,
+            ax=axes[row, col],
+        )
+
+fig.savefig(out / "leiden_local_global_spatial.png", bbox_inches="tight")
+```
+
+The first two columns read down a bar: what each condition and each sample is made of. The last two
+read the other way, how much of each cluster comes from each condition and from each sample. A cluster
+the model learned as an overarching program is spread across every sample in the fourth column,
+roughly in proportion to sample size; a cluster that belongs to one sample is a single wide block.
+
+```{python}
+#| label: leiden-composition
+condition_key = data_cols["condition_key"]
+conditions = list(adata.obs[condition_key].cat.categories)
+condition_colors = [st.palette(DATA)["condition"][c] for c in conditions]
+
+# `slide_condition` is a melton25 column; legnini23_pp.h5ad has no such column, so build it here.
+# Each sample carries exactly one condition, so this is the same partition as `sample` -- the
+# condition is in the label only to save the reader cross-referencing the two.
+SLIDE_CONDITION = "slide_condition"
+adata.obs[SLIDE_CONDITION] = pd.Categorical(
+    adata.obs[sample_key].astype(str) + " (" + adata.obs[condition_key].astype(str) + ")"
+)
+
+# Samples grouped by condition, so a condition-specific cluster reads as one block.
+slide_order = (
+    adata.obs[[SLIDE_CONDITION, sample_key, condition_key]]
+    .drop_duplicates()
+    .sort_values([condition_key, sample_key])[SLIDE_CONDITION]
+    .tolist()
+)
+slide_colors = [
+    mpl.colors.to_hex(mpl.colormaps[st.palette("categorical_alt")](i % 20)) for i in range(len(slide_order))
+]
+
+import pandas as pd
+def composition(rows, columns, row_order, column_order):
+    """Fraction of each `rows` group's cells falling in each `columns` category."""
+    return pd.crosstab(adata.obs[rows], adata.obs[columns], normalize="index").reindex(
+        index=row_order, columns=column_order, fill_value=0
+    )
+
+
+fig, axes = plt.subplots(2, 4, figsize=(21, 9), gridspec_kw={"width_ratios": [1, 4, 3, 4]})
+for row, which in enumerate(EMBEDDINGS):
+    key = f"leiden_{which}"
+    clusters = list(adata.obs[key].cat.categories)
+    cluster_colors = list(adata.uns[f"{key}_colors"])  # the colours the spatial panels use
+
+    by_condition = composition(condition_key, key, conditions, clusters)
+    by_slide = composition(SLIDE_CONDITION, key, slide_order, clusters)
+    per_cluster_condition = composition(key, condition_key, clusters, conditions)
+    per_cluster_slide = composition(key, SLIDE_CONDITION, clusters, slide_order)
+
+    for col, (frame, colors, xlabel) in enumerate(
+        [
+            (by_condition, cluster_colors, "condition"),
+            (by_slide, cluster_colors, SLIDE_CONDITION),
+            (per_cluster_condition, condition_colors, f"leiden_{which}"),
+            (per_cluster_slide, slide_colors, f"leiden_{which}"),
+        ]
+    ):
+        ax = axes[row, col]
+        frame.plot(kind="bar", stacked=True, color=colors, width=0.85, rot=90, legend=False, ax=ax)
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel("fraction of cells" if col == 0 else "")
+        ax.set_ylim(0, 1)
+        ax.margins(x=0.01)
+    axes[row, 0].set_title(f"{which} embedding", **st.title_kw)
+
+    axes[row, 1].legend(
+        title=f"leiden_{which}", bbox_to_anchor=(1.0, 1.0), loc="upper left", ncol=2, **st.legend_kw
+    )
+    axes[row, 2].legend(title=condition_key, bbox_to_anchor=(1.0, 1.0), loc="upper left", **st.legend_kw)
+    axes[row, 3].legend(
+        title=SLIDE_CONDITION, bbox_to_anchor=(1.0, 1.0), loc="upper left", ncol=2, **st.legend_kw
+    )
+
+fig.tight_layout()
+fig.savefig(out / "leiden_composition.png", bbox_inches="tight")
+```
+
+## Gene rank analysis
+
+### All samples, across conditions
+
+```{python}
+for metric in GENE_RANK_METRICS:
+    print(metric)
+    merged_df = calculate_gene_ranks(adata[adata.obs['split']=='train'],
+                    layer_key = data_cols['layer_key'],
+                    layers_local_pred = f'{SEED}_y_pred_local',
+                    layers_global_pred = f'{SEED}_y_pred_global',
+                    metric =metric)
+    gene_ranks(merged_df)
+```
+
+```{python}
+gene_ranks(merged_df)
+```

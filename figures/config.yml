@@ -6,7 +6,10 @@ plot_configs:
     legend_fontweight: bold
     title_fontsize: 14
     title_fontweight: bold
-    font_family: "DejaVu Sans"
+    font_family: "Arial"
+    label_fontsize: 5
+    # Frame, ticks and axis labels. Overrides the greys in src/figure_style.py.
+    axis_color: black
     cmap: viridis
   embeddings_plots:
     alpha: 0.75
@@ -35,8 +38,12 @@ plot_configs:
 palettes:
   continuous: viridis
   divergent: bwr
-  legnini23: #to change  
-    Immune Cell: "#4363d8"  
+  divergent_muted: coolwarm
+  interscale:
+    global: "#27828E"
+    local: "#EE9B00"
+  legnini23: #to change
+    Immune Cell: "#4363d8"
     Epithelial Cell: "#e6194B"
     Stromal Cell: "#25e907"
     ring_1: "#EE9B00" # furthest from SHH source
@@ -54,7 +61,7 @@ palettes:
       OLIG2: "#9467bd"
       IRX3: "#ff7f0e"
       DBX2: "#1f77b4"
-  melton25: #to change 
+  melton25: #to change
     Acinar: "#028E95"
     Alpha: "#f56d18"
     Beta: "#ff0000"
@@ -62,13 +69,13 @@ palettes:
     Endocrine: "#9c0101"
     Endothelial: "#ea7b95"
     Fibroblasts: "#f5d276"
-    Immune: "#999999"  
+    Immune: "#999999"
     Mast: "#0b559f"
     Chemotherapy + Radiotherapy: "#5fa8d3"
     Chemotherapy + Radiotherapy + Immunotherapy: "#bad6eb"
     Other: "#ff7f00"
     Unknown: "#BBBBBB"
-  damond19: 
+  damond19:
     B: "#4363d8"           # B cells - blue
     Tc: "#9A4EAE"          # Cytotoxic T cells - purple
     Th: "#5B9BD5"          # Helper T cells - light blue
@@ -85,7 +92,7 @@ palettes:
     otherimmune: "#999999" # Other immune - gray
     stromal: "#D2B48C"     # Stromal cells - tan
     unknown: "#CCCCCC"     # Unknown - light gray
-  chen22: 
+  chen22:
     Layer 1: "#B56576"
     Layer 2: "#6D597A"
     Layer 3: "#E56B6F"
@@ -93,10 +100,8 @@ palettes:
     Layer 5: "#E9AD8B"
     Layer 6: "#2B9D90"
     White Matter: "#D1D1D1"
-
-
-  Condition_pancreas: #to change 
-    ND: "#F5811F"  
+  Condition_pancreas: #to change
+    ND: "#F5811F"
     T1D: "#86A33C"
   Models:
     GCN: "#88C8B2"
@@ -104,10 +109,13 @@ palettes:
     InterScale: "#005F73"
     DualInterScale: "#005F73"
 slide_examples: # example slides/fov we use in the publication
-  legnini23: 
+  # Keys are the registry's dataset names (interscale/config_files/registry.yaml).
+  # `Melton_Jimenez` is kept as an alias for melton25 because ~15 existing scripts index this
+  # block by that spelling; src/configs/repro_config.py normalises both onto `melton25`.
+  legnini23:
     Ctrl: "slide4_A2-3"
     SSH: "slide4_B2-2"
-  Melton_Jimenez:
+  melton25:
     Ctrl: "1_12"
     T1D: "1_10"
 gene_sets: # gene sets used in the publication; lists keep their order

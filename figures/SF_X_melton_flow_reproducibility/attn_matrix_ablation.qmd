@@ -1,0 +1,258 @@
+---
+title: "Attention matrix ablation"
+subtitle: "Label and GEX permutation analysis"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    embed-resources: true
+    fig-format: png
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+jupyter: interscale-repro
+---
+
+# Attention matrix analysis
+
+Goals of this notebook:
+
+- cell-type by cell-type interaction matrix
+- Sender stream plot with sinks
+
+Dependencies: 
+- `src/attn_matrix_permutation.py`
+    - For label permutation analysis: `run_spatial_permutation_test()`
+    - For plotting: `plot_permutation_comparison()`
+
+Prerequisites:
+- trained model 
+
+## Imports and load data + models
+
+```{python}
+#| label: setup
+import json
+import sys
+from itertools import combinations
+from pathlib import Path
+
+import h5py
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from scipy.stats import spearmanr
+
+REPO = Path("/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/InterScale_reproducibility")
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))  # the ROOT, never REPO/"src" -- src/wandb.py shadows real wandb
+
+from src import load, load_sweep_models
+from src.attn_matrix_permutation import (
+    run_spatial_permutation_test,
+    plot_permutation_comparison,
+)
+from src.attention_metrics_ablation import (
+    label_null_matrices,
+    level_signal_table,
+    plot_level_matrices,
+    plot_observed_vs_null,
+    plot_sender_scores,
+    plot_signal_curves,
+    read_gex_levels,
+    read_label_null,
+)
+
+from interscale.evaluation import plot_global_directionality
+from interscale.evaluation.net_streams import compute_hierarchical_net_flow
+```
+
+
+```{python}
+
+DATA = "melton25"
+TASK = "node_reg"  # cell-masking
+
+# Load figure config (including cell type colors)
+cfg = load(start=REPO)
+st = cfg.style  # applies figures/config.yml's rcParams: dpi, font, sizes, title weight
+data_cols = cfg.data(DATA)
+
+# This notebook's own folder, not F4's: the panels below are the supplementary ablation, and the
+# cached inputs they read (null/, gex_shuffle/) are written here by the two scripts beside it.
+FIGURE_ID = "SF_X_melton_flow_reproducibility"
+out_dir = cfg.fig_dir(FIGURE_ID) / "img"
+out_dir.mkdir(parents=True, exist_ok=True)
+
+
+def save(ax, stem):
+    """Write a figure as .pdf (for the manuscript) and .png (for looking at)."""
+    for suffix in ("pdf", "png"):
+        ax.figure.savefig(out_dir / f"{stem}.{suffix}", bbox_inches="tight")
+
+# Load model config (e.g. model seed)
+model_info = cfg.model(DATA)
+SEED = model_info["seed"]  # names the obsm key run_inference writes: f"{SEED}_attn_matrix"
+
+# Load data
+sweep = load_sweep_models(DATA, TASK, model_info["wandb_id"], seeds=[model_info["seed"]])
+adata = sweep.read_adata()
+
+# Load model
+adata, model = sweep.run_inference(adata, model_info["seed"], prefix=f"{model_info['seed']}")
+```
+
+## Label permutation
+
+Does a direction in the net flow say more than the window's composition? The shuffle permutes
+cell type labels **within each window** and recomputes the flow from the same relevance matrix.
+
+A direction that survives this depends on where the cell types sit in the attention, not on how many of each the window holds.
+
+Two things it cannot:
+- It cannot say whether a **pair** carries signal beyond the two cell
+types' sender scores, because one shuffle destroys all cell-type structure at once; pair
+significance is inherited from the two scores. 
+
+The numbers come from `permutation_null.py` in this folder, which has already run for all ten
+(arm, seed) pairs; nothing is permuted here. Original notebook:
+`notebooks/melton_jimenez_25/Interaction_analysis.ipynb`.
+
+```{python}
+RUN_LABEL_PERMUTATION = True
+
+if RUN_LABEL_PERMUTATION:
+    s1 = run_spatial_permutation_test(
+        adata,
+        n_permutations=1000,
+        window_key=data_cols["window_key"],
+        sample_key=data_cols["sample"],
+        condition_key=data_cols["condition"],
+        cell_type_col=data_cols["cell_type"],
+        attn_matrix_key=f"{SEED}_attn_matrix",
+        compute_net=True,
+        random_seed=42,
+    )
+```
+
+```{python}
+if RUN_LABEL_PERMUTATION:
+    for condition in ("T1D", "ND"):
+        # (fig, axes); save() reads .figure off the axes, so both panels go into one file.
+        fig, axes = plot_permutation_comparison(s1, condition_name=condition, figsize=(14, 6))
+        save(axes[0], f"label_null_matrix_{condition}_{SEED}")
+```
+
+
+## Gene expression shuffling
+
+Run all six levels, one SLURM array task each, about 5 minutes per level:
+
+```bash
+mkdir -p figures/SF_X_melton_flow_reproducibility/logs
+sbatch figures/SF_X_melton_flow_reproducibility/run_train_gex_shuffle.sbatch
+```
+
+One level on its own (task 5 is 100%), and a one-epoch check that writes outside the figure
+folder so a throwaway run leaves no manifest here:
+
+```bash
+sbatch --array=5 figures/SF_X_melton_flow_reproducibility/run_train_gex_shuffle.sbatch
+sbatch --array=5 figures/SF_X_melton_flow_reproducibility/run_train_gex_shuffle.sbatch \
+    --max-epochs 1 --fig-dir /path/outside/the/repo
+```
+
+What a level resolves to, without training anything:
+
+```bash
+.../run_interscale.sh figures/SF_X_melton_flow_reproducibility/train_gex_shuffle.py --levels 50 --dry-run
+```
+
+The label null leaves the trained model alone, so it cannot ask whether the **attention** depends
+on the spatial arrangement of expression. That needs the model retrained on scrambled data: at
+each level a growing share of cells has its whole expression profile swapped with another cell's,
+while coordinates, cell-type labels, splits and windows stay where they are. A flow that rests on
+spatial organisation should fade as the level grows; a flat curve says the flow does not depend
+on where expression sits.
+
+The original notebook (`notebooks/melton_jimenez_25/net_flow_permutation_cosmx.ipynb`) declares
+its own model settings — 20 epochs, no early stopping, package defaults elsewhere — so its levels
+are a different model from the one this notebook loads. `train_gex_shuffle.py` in this folder
+takes the config off the wandb run of **this** sweep model instead and changes only the
+expression matrix, the checkpoint folder and `dataset.name`. Level 0 is the identity permutation,
+trained through the same path, so it is both the reference and the check that the retraining
+reproduces the sweep model.
+
+Each level's wandb run id and checkpoint artifact are in `gex_shuffle/manifest_<pct>.json`, so the
+models load again without retraining. The six below are what the panels are drawn from, trained
+on 2026-11-13 as job 43266638:
+
+| Level | Profiles swapped | Epochs | `val_pearson_corr` | wandb run | Checkpoint artifact |
+|---|---|---|---|---|---|
+| 0% | 0 | 57 | 0.08016 | `7tpao649` | `model-7tpao649:best` |
+| 10% | 38,671 | 40 | 0.07466 | `k0bp78es` | `model-k0bp78es:best` |
+| 20% | 77,344 | 40 | 0.06857 | `7y2fw8ib` | `model-7y2fw8ib:best` |
+| 50% | 193,362 | 40 | 0.04233 | `8enmkjft` | `model-8enmkjft:best` |
+| 80% | 309,380 | 40 | 0.03457 | `wamr59uv` | `model-wamr59uv:best` |
+| 100% | 386,724 | 40 | 0.00091 | `ms7lmr85` | `model-ms7lmr85:best` |
+
+All six runs are in the wandb project `InterScale_hyperparameter_sweep`, each carrying
+`gex_shuffle_level_pct` in its summary. To reload one:
+`wandb.Api().artifact("francesca-drummer/InterScale_hyperparameter_sweep/model-<run>:best")`.
+
+**The control held.** Level 0 is the identity permutation put through the same training path, so
+it should reproduce the sweep model it took its config from. Against run `rn19heyd` it stopped at
+the same epoch 57 and matched every validation metric to four decimals: `val_pearson_corr` 0.08016
+against 0.08025, `val_r2` -0.03232 against -0.03233, `val_loss` equal at 0.01327.
+
+**Prediction decays with the shuffle, the net flow does not.** `val_pearson_corr` falls from
+0.080 to 0.0009 across the six levels, a correlation of -0.98 with the level. The aggregate
+absolute net flow below does not follow it (correlation -0.32): levels 10% and 80% sit above
+level 0, and only 100% is clearly lowest. `compute_hierarchical_net_flow` rescales each window's
+attention to a maximum of 1, so this measure reports how concentrated the attention is rather
+than how strong it is.
+
+```{python}
+#| label: gex-load
+gex_dir = cfg.fig_dir(FIGURE_ID) / "gex_shuffle"
+gex_flows = gex_manifest = None
+try:
+    gex_flows, gex_manifest = read_gex_levels(gex_dir)
+except FileNotFoundError as exc:
+    print(exc)
+
+if gex_flows:
+    cols = ["run_id", "profiles_swapped", "epochs", "minutes", "val_pearson_corr", "artifact"]
+    display(gex_manifest[[c for c in cols if c in gex_manifest]])
+else:
+    print("no levels yet -- run the sbatch above")
+```
+
+```{python}
+#| label: gex-signal
+if gex_flows:
+    signal = level_signal_table(gex_flows)
+    signal.to_csv(gex_dir / "partial_permutation_signal.csv", index=False)
+    # From the table itself, so this section does not depend on the label one having run.
+    cell_types = sorted(signal["cell_type"].unique())
+    fig, ax = plot_signal_curves(signal, st.cell_types(DATA, cell_types))
+    ax.set_title("Net flow signal against expression permutation", **st.title_kw)
+    save(ax, "gex_shuffle_signal")
+```
+
+```{python}
+#| label: gex-matrices
+if gex_flows:
+    for condition in ("all_samples", "ND", "T1D"):
+        fig, axes = plot_level_matrices(
+            gex_flows,
+            condition,
+            st.divergent_cmap,
+            title=f"{condition}: net flow by permutation level",
+            title_kw=st.title_kw,
+        )
+        save(axes.ravel()[0], f"gex_shuffle_matrices_{condition}")
+```

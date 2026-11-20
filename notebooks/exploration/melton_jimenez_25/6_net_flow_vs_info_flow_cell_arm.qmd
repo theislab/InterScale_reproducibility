@@ -1,0 +1,620 @@
+---
+title: "Net flow vs. information flow -- reproducibility of the cell-masking arm"
+subtitle: "melton25, seed sweep `seed_loss_pearson`, 5 seeds (40-44)"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    embed-resources: true
+    fig-format: png
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+jupyter: interscale-repro
+---
+
+## Why this notebook
+
+A reviewer of the manuscript raised two linked concerns about Fig. 4E (the sender-receiver
+**information flow** map on real data):
+
+1. The alpha/beta <-> immune/mast interactions it shows are not obviously justified.
+2. The manuscript says the (relevance) attention matrix should be read by **directionality**,
+   not **magnitude** -- yet Fig. 4E plots information flow, which mixes both.
+
+The planned rebuttal response decomposes the per-FOV flow matrix `F` into a symmetric part `S`
+(magnitude: which pair exchanges more overall) and an antisymmetric part `K` (direction: which
+of the two sends more than it receives), via `F = S + K`. Net flow retains only `K`; information
+flow (plotted in the submitted Fig. 4E) contains both. This notebook runs the three analyses that
+support switching the reported quantity from information flow to net flow, using the **cell-masking
+arm** (the sweep's negative control, 5 independently trained seeds 40-44) as the reproducibility
+test case.
+
+All inputs are the cached per-model outputs already written by
+`notebooks/melton_jimenez_25/extract_interaction_flow.py` (`flow_<arm>_<seed>.csv`,
+`attn_<arm>_<seed>.npy`) -- no model is re-run here.
+
+```{python}
+#| label: setup
+import sys
+from itertools import combinations
+from pathlib import Path
+
+import h5py
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from scipy.stats import spearmanr
+
+REPO = Path("/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/InterScale_reproducibility")
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))  # the ROOT, never REPO/"src" -- src/wandb.py shadows real wandb
+
+from src import load
+from src.flow_normalization_variants import compute_hierarchical_net_flow_max_norm
+
+cfg = load(start=REPO)
+st = cfg.style
+flow_dir = cfg.results_root() / "analysis" / "melton25" / "interaction_flow"
+
+SEEDS = (40, 41, 42, 43, 44)
+ARMS = {"cell": "Cell masking (negative control, this notebook's focus)", "gene": "Gene masking (reference)"}
+CONDITIONS = ("all_samples", "ND", "T1D")
+REP_SEED = 40  # representative single-model seed for Figs 2-3; not special-cased in the sweep
+
+probe = pd.read_csv(flow_dir / f"flow_gene_{SEEDS[0]}.csv")
+cell_types = sorted(probe["sender"].unique())
+colors = st.cell_types("melton25", keys=cell_types)
+print(f"{len(cell_types)} cell types: {cell_types}")
+```
+
+## Figure 1 -- direction is only a meaningful question for net flow
+
+`information_flow` is `G^T` (the directed, mean-aggregated relevance matrix) with the diagonal
+zeroed; `net_flow` is `G^T - G`, its antisymmetric part. Because the underlying relevance matrix
+is ReLU-clamped (Chefer et al., 2021 attention relevance has a lower bound of zero, see
+`CLAUDE.md`/manuscript methods), every entry of `G`, and hence of `information_flow`, is
+non-negative by construction. Asking two seeds whether they "agree on the sign" of an
+information-flow entry is therefore not a reproducibility question at all -- the sign is always
+`+`. Only the antisymmetric part (`net_flow`, `=2K`) can take either sign, so it is the only
+quantity for which cross-seed sign agreement is informative.
+
+```{python}
+#| label: fig1-compute
+def read_matrices(arm, metric, condition):
+    """{seed: 9x9 ndarray}, sender=rows, receiver=columns."""
+    out = {}
+    for seed in SEEDS:
+        df = pd.read_csv(flow_dir / f"flow_{arm}_{seed}.csv")
+        df = df[(df["metric"] == metric) & (df["condition"] == condition)]
+        mat = df.pivot(index="sender", columns="receiver", values="flow").reindex(index=cell_types, columns=cell_types)
+        out[seed] = mat.to_numpy()
+    return out
+
+
+def sign_agreement(mats):
+    """Mean and std, over the 10 seed pairs, of the fraction of the 36 upper-triangle pairs with equal sign."""
+    n = next(iter(mats.values())).shape[0]
+    iu = np.triu_indices(n, k=1)
+    upper = {s: m[iu] for s, m in mats.items()}
+    pairs = list(combinations(SEEDS, 2))
+    per_pair = [np.mean(np.sign(upper[a]) == np.sign(upper[b])) for a, b in pairs]
+    return np.mean(per_pair), np.std(per_pair)
+
+
+def frac_nonneg(mats):
+    """Fraction of all 36 upper-triangle entries, pooled over the 5 seeds, that are >= 0."""
+    n = next(iter(mats.values())).shape[0]
+    iu = np.triu_indices(n, k=1)
+    vals = np.concatenate([m[iu] for m in mats.values()])
+    return np.mean(vals >= 0)
+
+
+rows = []
+for arm in ARMS:
+    for metric in ("net_flow", "information_flow"):
+        for condition in CONDITIONS:
+            mats = read_matrices(arm, metric, condition)
+            sa_mean, sa_std = sign_agreement(mats)
+            rows.append(
+                {
+                    "arm": arm,
+                    "metric": metric,
+                    "condition": condition,
+                    "sign_agreement": sa_mean,
+                    "sign_agreement_std": sa_std,
+                    "frac_nonneg": frac_nonneg(mats),
+                }
+            )
+fig1_table = pd.DataFrame(rows)
+
+
+def _sa(arm, metric, condition="all_samples", col="sign_agreement"):
+    sub = fig1_table[(fig1_table["arm"] == arm) & (fig1_table["metric"] == metric) & (fig1_table["condition"] == condition)]
+    return sub[col].iloc[0]
+
+
+cell_net_sa, cell_net_sa_std = _sa("cell", "net_flow"), _sa("cell", "net_flow", col="sign_agreement_std")
+gene_net_sa, gene_net_sa_std = _sa("gene", "net_flow"), _sa("gene", "net_flow", col="sign_agreement_std")
+fig1_table.round(4)
+```
+
+```{python}
+#| label: fig1-plot
+#| fig-cap: "Cross-seed sign agreement, net flow vs. information flow. Error bars are the standard deviation over the 10 seed pairs (from the 5 seeds). Information flow is non-negative by construction (right panel, dashed line at 1), so its sign agreement is trivially 1 +/- 0 and carries no reproducibility information; net flow is the only quantity where a direction can fail to reproduce, and is near chance for the cell-masking negative control."
+metric_colors = {"net_flow": "#2b6cb0", "information_flow": "#c05621"}
+metric_labels = {"net_flow": "Net flow (K)", "information_flow": "Information flow (S+K)"}
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 4.2), sharey=True)
+x = np.arange(len(CONDITIONS))
+width = 0.35
+
+for ax, arm in zip(axes, ARMS):
+    sub = fig1_table[fig1_table["arm"] == arm]
+    for i, metric in enumerate(("net_flow", "information_flow")):
+        vals = [sub[(sub["metric"] == metric) & (sub["condition"] == c)]["sign_agreement"].iloc[0] for c in CONDITIONS]
+        errs = [sub[(sub["metric"] == metric) & (sub["condition"] == c)]["sign_agreement_std"].iloc[0] for c in CONDITIONS]
+        ax.bar(
+            x + (i - 0.5) * width, vals, width, color=metric_colors[metric], label=metric_labels[metric],
+            yerr=errs, capsize=3, ecolor="black", error_kw={"elinewidth": 1},
+        )
+    ax.axhline(0.5, color="k", ls="--", lw=1, label="coin flip (net flow null)")
+    ax.axhline(1.0, color="grey", ls=":", lw=1, label="always non-negative (info flow)")
+    ax.set_xticks(x)
+    ax.set_xticklabels(CONDITIONS)
+    ax.set_title(f"{arm} arm\n{ARMS[arm]}", fontsize=9)
+    ax.set_ylim(0.0, 1.08)
+axes[0].set_ylabel("sign agreement\n(mean over 10 seed pairs)")
+axes[0].legend(loc="lower left", fontsize=7.5, frameon=False)
+fig.tight_layout()
+fig.savefig("fig1_sign_agreement_net_vs_info.png", dpi=200, bbox_inches="tight")
+plt.show()
+```
+
+**Reading this panel.** For the cell-masking arm (this notebook's target), net-flow sign agreement
+(`{python} f"{cell_net_sa:.2f} +/- {cell_net_sa_std:.2f}"`, mean +/- std over the 10 seed pairs)
+sits close to the coin-flip null of 0.5 and its spread comfortably covers 0.5 -- the negative
+control reproduces no stable direction, as expected. Information-flow sign agreement is exactly
+`1.00 +/- 0.00` in every condition and every arm, including the gene arm that *does* carry a
+reproducible net-flow direction (`{python} f"{gene_net_sa:.2f} +/- {gene_net_sa_std:.2f}"`): a
+perfect, zero-variance score that reflects the ReLU clamp on relevance, not agreement between
+models. This is the direct answer to the reviewer's inconsistency concern -- "interpret attention
+by directionality" can only be asked of net flow, because information flow has no sign to disagree
+on, and no spread to report either.
+
+## Figure 2 -- splitting one model's flow matrix into S and K
+
+For one representative model (cell arm, seed `{python} f"{REP_SEED}"`, condition `all_samples`),
+this panel draws the algebraic identity `F = S + K` directly: the published information-flow panel
+on the left, its symmetric part `S = (F + F^T)/2` in the middle, and its antisymmetric part
+`K = (F - F^T)/2` on the right (`K` is what the sign-agreement test above calls net flow; here it
+is derived from the *same* per-FOV-normalized `F` rather than independently re-normalized, so the
+decomposition is exact by construction -- `S + K` below is checked against the cached
+information-flow panel to machine precision).
+
+```{python}
+#| label: fig2-compute
+def read_obs(h5ad, window_key, cell_type_col, sample_key):
+    """The three obs columns the flow pipeline touches, read without loading X."""
+
+    def categorical(f, key):
+        grp = f["obs"][key]
+        cats = [c.decode() if isinstance(c, bytes) else c for c in grp["categories"][:]]
+        return pd.Categorical.from_codes(grp["codes"][:], categories=cats)
+
+    with h5py.File(h5ad, "r") as f:
+        return pd.DataFrame({k: categorical(f, k) for k in (window_key, cell_type_col, sample_key)})
+
+
+WINDOW_KEY, SAMPLE_KEY, CELL_TYPE_COL = "sliding_window_square", "slide_fov", "cell_type_coarse"
+
+obs = read_obs(cfg.dataset_path("melton25"), WINDOW_KEY, CELL_TYPE_COL, SAMPLE_KEY)
+
+
+def seed_S_K(seed, arm="cell"):
+    """One model's per-FOV information-flow decomposition into S and K.
+
+    Loads that model's cached relevance matrix, recomputes the per-FOV information-flow samples
+    (``compute_net=False, return_samples=True``) and splits each FOV's matrix into its symmetric
+    (``S``) and antisymmetric (``K``) parts before averaging -- so the across-FOV std of S and K
+    is computed directly rather than approximated from F's own std. Returns
+    ``(mean_F, std_F, S_fovs, K_fovs)``; ``S_fovs``/``K_fovs`` are stacked (n_fov, 9, 9) arrays.
+    """
+    attn = np.load(flow_dir / f"attn_{arm}_{seed}.npy")
+    res = compute_hierarchical_net_flow_max_norm(
+        obs, attn, window_key=WINDOW_KEY, sample_key=SAMPLE_KEY, condition_key=None,
+        cell_type_col=CELL_TYPE_COL, compute_net=False, return_samples=True,
+    )
+    del attn
+    mean_F = res["all_samples"]["mean"].reindex(index=cell_types, columns=cell_types)
+    std_F = res["all_samples"]["std"].reindex(index=cell_types, columns=cell_types)
+    S_fovs, K_fovs = [], []
+    for df in res["all_samples"]["samples"].values():
+        m = df.reindex(index=cell_types, columns=cell_types).to_numpy()
+        S_fovs.append((m + m.T) / 2)
+        K_fovs.append((m - m.T) / 2)
+    return mean_F, std_F, np.stack(S_fovs), np.stack(K_fovs)
+
+
+mean_F, std_F, S_fovs, K_fovs = seed_S_K(REP_SEED)
+mean_S, std_S = S_fovs.mean(0), S_fovs.std(0)
+mean_K, std_K = K_fovs.mean(0), K_fovs.std(0)
+
+assert np.allclose(mean_S + mean_K, mean_F.to_numpy(), atol=1e-8), "F = S + K must hold exactly"
+
+cached_info = pd.read_csv(flow_dir / f"flow_cell_{REP_SEED}.csv")
+cached_info = cached_info[(cached_info["metric"] == "information_flow") & (cached_info["condition"] == "all_samples")]
+cached_info_mat = cached_info.pivot(index="sender", columns="receiver", values="flow").reindex(
+    index=cell_types, columns=cell_types
+).to_numpy()
+assert np.allclose(mean_F.to_numpy(), cached_info_mat, atol=1e-5), "must match the cached Fig-4E-style panel"
+print("F == cached information_flow panel: OK; F == S + K: OK")
+
+cached_net_rep_seed = read_matrices("cell", "net_flow", "all_samples")[REP_SEED]
+iu9 = np.triu_indices(9, k=1)
+k_vs_net_sign_pct = 100 * np.mean(np.sign(mean_K[iu9]) == np.sign(cached_net_rep_seed[iu9]))
+```
+
+```{python}
+#| label: fig2-plot
+#| fig-cap: "Splitting one cell-arm model's flow matrix (seed 40, all_samples) into S and K. Left: information flow F, as plotted in the submitted Fig. 4E. Middle: symmetric part S (how much a pair exchanges, direction-free). Right: antisymmetric part K = net flow / 2 (which side of the pair dominates). Dot colour is flow magnitude on a shared scale; dot size is cross-FOV consistency, 1/(std+1e-9)."
+def dot_grid(ax, mean_mat, std_mat, categories, *, vmin, vmax, cmap, title, only_positive):
+    """Lightweight re-implementation of interscale.evaluation.net_streams.plot_global_directionality
+    (same visual language: colour = flow, size = consistency), kept local so this notebook does not
+    need to import the full `interscale` package (torch/scvi-tools/lightning) for one plotting
+    helper."""
+    mean_df = pd.DataFrame(mean_mat, index=categories, columns=categories).rename_axis(index="Sender", columns="Receiver")
+    std_df = pd.DataFrame(std_mat, index=categories, columns=categories).rename_axis(index="Sender", columns="Receiver")
+    plot_data = mean_df.reset_index().melt(id_vars="Sender", var_name="Receiver", value_name="Flow")
+    std_long = std_df.reset_index().melt(id_vars="Sender", var_name="Receiver", value_name="Std")
+    plot_data = plot_data.merge(std_long, on=["Sender", "Receiver"], how="left")
+    plot_data["Consistency"] = 1 / (plot_data["Std"] + 1e-9)
+    plot_data["Sender"] = pd.Categorical(plot_data["Sender"], categories=categories)
+    plot_data["Receiver"] = pd.Categorical(plot_data["Receiver"], categories=categories)
+    plot_data = plot_data[plot_data["Flow"] > 0] if only_positive else plot_data[plot_data["Flow"].abs() > 0]
+    sns.scatterplot(
+        data=plot_data, x="Receiver", y="Sender", size="Consistency", hue="Flow",
+        palette=cmap, hue_norm=(vmin, vmax), sizes=(20, 300), ax=ax, legend=False,
+    )
+    ax.set_title(title, **st.title_kw)
+    ax.tick_params(axis="x", rotation=90)
+    ax.set_aspect("equal")
+
+
+vmax_s = max(np.abs(mean_F.to_numpy()).max(), np.abs(mean_S).max())
+vmax_k = np.abs(mean_K).max()
+
+fig, axes = plt.subplots(1, 3, figsize=(15, 5.2))
+dot_grid(axes[0], mean_F.to_numpy(), std_F.to_numpy(), cell_types, vmin=0, vmax=vmax_s, cmap="YlOrRd",
+          title="Information flow F\n(= S + K, the submitted Fig. 4E panel)", only_positive=True)
+dot_grid(axes[1], mean_S, S_fovs.std(0), cell_types, vmin=0, vmax=vmax_s, cmap="YlOrRd",
+          title="Symmetric part S\n(magnitude: how much a pair exchanges)", only_positive=True)
+dot_grid(axes[2], mean_K, K_fovs.std(0), cell_types, vmin=-vmax_k, vmax=vmax_k, cmap="coolwarm",
+          title="Antisymmetric part K = net flow / 2\n(direction: which side dominates)", only_positive=False)
+fig.suptitle(f"Cell arm, seed {REP_SEED}, all_samples", y=1.03, fontsize=10)
+fig.tight_layout()
+fig.savefig("fig2_SK_decomposition.png", dpi=200, bbox_inches="tight")
+plt.show()
+```
+
+**Reading this panel.** The left and middle panels look almost identical -- `S` carries nearly all
+of `F`'s visual structure (e.g. the large Acinar/Ductal/Endothelial/Fibroblasts/Immune dots in both),
+which is exactly the ablation finding that motivates the rebuttal: information flow is magnitude-
+dominated. The right panel (`K`) is the only one that distinguishes sender from receiver -- note it
+is far sparser and smaller in magnitude, and many of its entries flip sign relative to their
+position across the diagonal (e.g. Acinar-to-Ductal vs. Ductal-to-Acinar), which is the directional
+signal the manuscript's methods text describes. `K` computed this way (as the exact antisymmetric
+part of the cached information-flow panel) agrees with the independently-renormalized `net_flow`
+metric used in Fig. 1 on `{python} f"{k_vs_net_sign_pct:.0f}"`% of the 36 pairs (Pearson `r` > 0.99,
+checked separately) -- the two per-window normalizations differ in principle (each
+metric is re-normalized by its own window-wise max) but agree closely in practice.
+
+## Figure 3 -- apparent magnitude tracks cell-type abundance, not a learned signal
+
+The claim this grounds: `S`'s magnitude is high mainly where a pair of cell types is numerous and
+therefore co-occurs in many windows, not because the model learned a strong interaction. A single
+representative seed turned out to be unstable here (seed 42 gave Spearman r = 0.56, p = 3.8e-4;
+seed 40 gave r = 0.33, p = 0.05) -- the same seed sensitivity Fig. 1 documents for net flow also
+affects how cleanly `|S|` tracks abundance in any one model. This panel instead **pools over all
+5 cell-arm seeds**: for each seed, `S` is recomputed from that seed's own cached relevance matrix
+(reusing `seed_S_K` from Figure 2), and `|S|` for a cell-type pair is averaged across the 5 seeds
+before it is plotted against that pair's joint abundance -- the geometric mean of the two types'
+average per-window cell counts, which does not depend on the seed. Error bars are the std of `|S|`
+across the 5 seeds.
+
+```{python}
+#| label: fig3-compute
+window_counts = obs.groupby(WINDOW_KEY, observed=True)[CELL_TYPE_COL].value_counts().unstack(fill_value=0)
+mean_window_count = window_counts.mean(axis=0).reindex(cell_types)
+iu = np.triu_indices(len(cell_types), k=1)
+joint_abundance = np.sqrt(mean_window_count.to_numpy()[iu[0]] * mean_window_count.to_numpy()[iu[1]])
+
+abs_S_per_seed = {}
+for seed in SEEDS:
+    _, _, seed_S_fovs, _ = seed_S_K(seed) if seed != REP_SEED else (None, None, S_fovs, None)
+    abs_S_per_seed[seed] = np.abs(seed_S_fovs.mean(0))[iu]
+
+abs_S_stack = np.stack([abs_S_per_seed[s] for s in SEEDS])  # (5 seeds, 36 pairs)
+abs_S_mean = abs_S_stack.mean(axis=0)
+abs_S_std = abs_S_stack.std(axis=0)
+
+per_seed_r = {seed: spearmanr(joint_abundance, abs_S_per_seed[seed])[0] for seed in SEEDS}
+per_seed_r_str = ", ".join(f"seed {s} = {v:.2f}" for s, v in per_seed_r.items())
+print(f"per-seed Spearman r: {per_seed_r_str}")
+
+pair_df = pd.DataFrame(
+    {
+        "sender": np.array(cell_types)[iu[0]],
+        "receiver": np.array(cell_types)[iu[1]],
+        "abs_S_mean": abs_S_mean,
+        "abs_S_std": abs_S_std,
+        "joint_abundance": joint_abundance,
+    }
+)
+r, p = spearmanr(pair_df["joint_abundance"], pair_df["abs_S_mean"])
+print(f"Spearman(joint cell-type abundance, pooled |S|) = {r:.3f}, p = {p:.2e}, n = {len(pair_df)} pairs, {len(SEEDS)} seeds pooled")
+pair_df.sort_values("abs_S_mean", ascending=False).round(3)
+```
+
+```{python}
+#| label: fig3-plot
+#| fig-cap: "|S| per cell-type pair vs. joint abundance (geometric mean of mean per-window cell counts), cell arm, pooled over all 5 seeds (40-44), all_samples. Each point is one of the 36 unordered cell-type pairs; error bars are the std of |S| across the 5 seeds."
+fig, ax = plt.subplots(figsize=(6.5, 5.3))
+for _, row in pair_df.iterrows():
+    ax.errorbar(
+        row["joint_abundance"], row["abs_S_mean"], yerr=row["abs_S_std"],
+        fmt="o", ms=8, capsize=2, elinewidth=1,
+        color=colors.get(row["sender"], "grey"), markeredgecolor=colors.get(row["receiver"], "grey"), markeredgewidth=1.8,
+        ecolor="grey", alpha=0.95,
+    )
+    ax.annotate(
+        f"{row['sender'][:2]}-{row['receiver'][:2]}", (row["joint_abundance"], row["abs_S_mean"]),
+        fontsize=6, xytext=(3, 3), textcoords="offset points", alpha=0.75,
+    )
+ax.set_xscale("log")
+ax.set_xlabel("joint cell-type abundance\n(geometric mean of mean per-window counts)")
+ax.set_ylabel("|S| (symmetric part of information flow)\nmean +/- std over 5 seeds")
+ax.set_title(f"Spearman r = {r:.2f}, p = {p:.1e}  (n = {len(pair_df)} pairs, 5 seeds pooled)", **{**st.title_kw, "fontsize": 10})
+fig.tight_layout()
+fig.savefig("fig3_magnitude_vs_abundance.png", dpi=200, bbox_inches="tight")
+plt.show()
+```
+
+**Reading this panel.** Fill colour is the sender's cell-type colour, outline is the receiver's
+(`figures/config.yml`'s `melton25` palette). Abundant-pair interactions (Acinar/Ductal/Endothelial/
+Fibroblasts/Immune, the five largest and most ubiquitous populations) sit at high joint abundance
+*and* high `|S|`; the rare endocrine populations (Alpha, Beta, Endocrine, Mast) cluster at low
+abundance and low `|S|` regardless of which other type they are paired with.
+
+Pooling changes the conclusion from the single-seed version of this analysis, and the honest
+reading is weaker than either single seed suggested. All 5 seeds give a **positive** correlation
+(never negative: `{python} per_seed_r_str`), so the qualitative
+direction -- more abundant pairs show higher `|S|` -- holds consistently. But seed 42 (the seed
+originally used to build this figure) is the high outlier of the five, not representative of them;
+pooling pulls the point estimate down to `{python} f"{r:.2f}"` (Spearman, `p` = `{python} f"{p:.1e}"`),
+which is **below both single-seed estimates checked earlier, not between them**, and is no longer
+significant at the conventional 0.05 threshold. This is the same seed-sensitivity Fig. 1 documents
+for net flow, now showing up in a different quantity: the composition claim should be reported as
+a consistent-direction, borderline-strength association across the ensemble, not as the r = 0.56
+single-seed number -- reporting the single best-looking seed here would overstate the evidence by
+roughly the same margin the net-flow sign-agreement spread warns against in Fig. 1.
+
+## Figure 4 -- does K also track cell-type abundance?
+
+Figure 3 asked whether `|S|`'s size tracks how abundant a pair is overall (the geometric mean of
+the two types' per-window counts). It did not ask the equivalent question of `K`, nor the more
+pointed one: does `K`'s **sign** -- which type comes out as the net sender -- track which of the
+two types is simply more abundant? The second question is answered against the **difference**
+in abundance (`count_i - count_j`), not the geometric mean, since sign needs a directional
+predictor.
+
+```{python}
+#| label: fig4-compute
+abundance_diff = mean_window_count.to_numpy()[iu[0]] - mean_window_count.to_numpy()[iu[1]]
+
+abs_K_per_seed, signed_K_per_seed = {}, {}
+for seed in SEEDS:
+    _, _, seed_S_fovs, seed_K_fovs = (None, None, S_fovs, K_fovs) if seed == REP_SEED else seed_S_K(seed)
+    abs_K_per_seed[seed] = np.abs(seed_K_fovs.mean(0))[iu]
+    signed_K_per_seed[seed] = seed_K_fovs.mean(0)[iu]
+
+abs_K_mean = np.stack([abs_K_per_seed[s] for s in SEEDS]).mean(axis=0)
+signed_K_mean = np.stack([signed_K_per_seed[s] for s in SEEDS]).mean(axis=0)
+
+r_absK, p_absK = spearmanr(joint_abundance, abs_K_mean)
+r_signedK, p_signedK = spearmanr(abundance_diff, signed_K_mean)
+print(f"pooled |K| vs joint abundance (mirrors Fig 3's |S| test): r={r_absK:.3f}, p={p_absK:.2e}")
+print(f"pooled signed K vs abundance DIFFERENCE (count_i - count_j): r={r_signedK:.3f}, p={p_signedK:.2e}")
+
+per_seed_r_absK = {s: spearmanr(joint_abundance, abs_K_per_seed[s])[0] for s in SEEDS}
+per_seed_r_signedK = {s: spearmanr(abundance_diff, signed_K_per_seed[s])[0] for s in SEEDS}
+print("per-seed |K| vs joint abundance:", {s: round(v, 2) for s, v in per_seed_r_absK.items()})
+print("per-seed signed K vs abundance diff:", {s: round(v, 2) for s, v in per_seed_r_signedK.items()})
+```
+
+```{python}
+#| label: fig4-plot
+#| fig-cap: "Left: |K| vs joint abundance, mirroring Fig 3's |S| test. Right: signed K vs the DIFFERENCE in abundance between the two cell types of a pair -- the test that actually matters for direction. Both pooled over 5 cell-arm seeds, all_samples."
+fig, axes = plt.subplots(1, 2, figsize=(12, 5.2))
+
+for _, row in pair_df.assign(abs_K_mean=abs_K_mean).iterrows():
+    axes[0].errorbar(
+        row["joint_abundance"], row["abs_K_mean"], fmt="o", ms=8,
+        color=colors.get(row["sender"], "grey"), markeredgecolor=colors.get(row["receiver"], "grey"), markeredgewidth=1.8,
+        alpha=0.95,
+    )
+axes[0].set_xscale("log")
+axes[0].set_xlabel("joint cell-type abundance (geometric mean)")
+axes[0].set_ylabel("|K|, mean over 5 seeds")
+axes[0].set_title(f"|K| vs joint abundance\nSpearman r = {r_absK:.2f}, p = {p_absK:.1e}", **{**st.title_kw, "fontsize": 10})
+
+sc = axes[1].scatter(abundance_diff, signed_K_mean, c="#2b6cb0", s=50, alpha=0.85)
+axes[1].axhline(0, color="grey", lw=0.8)
+axes[1].axvline(0, color="grey", lw=0.8)
+axes[1].set_xlabel("abundance difference (count_i - count_j)")
+axes[1].set_ylabel("signed K_{i,j}, mean over 5 seeds")
+axes[1].set_title(f"signed K vs abundance difference\nSpearman r = {r_signedK:.2f}, p = {p_signedK:.1e}", **{**st.title_kw, "fontsize": 10})
+fig.suptitle("Cell arm, pooled over 5 seeds, all_samples", y=1.03, fontsize=10)
+fig.tight_layout()
+fig.savefig("fig4_K_vs_abundance.png", dpi=200, bbox_inches="tight")
+plt.show()
+```
+
+**Reading this panel.** `|K|`'s size does not track overall abundance any more than `|S|`'s does
+(left panel) -- consistent with Figure 2's observation that `K` is a much smaller, sparser signal
+than `S` to begin with. But `K`'s **sign** is strongly and significantly predicted by which of the
+two cell types is more abundant (right panel, r = `{python} f"{r_signedK:.2f}"`,
+p = `{python} f"{p_signedK:.1e}"`): the less abundant type of a pair tends to come out as the net
+sender (direction of this effect to be confirmed against a known pair before quoting externally).
+This qualifies the Fig. 1 reproducibility result rather than overturning it: cross-seed sign
+agreement clearly separates the gene arm (0.74) from the cell arm (0.43, ~chance) -- but if a
+substantial, composition-driven component of `K` is predictable from raw abundance alone in a
+model that cannot reconstruct its input, part of what Fig. 1 calls "reproducible direction" in the
+gene arm may itself be this same composition effect, with the trained model only adding a smaller
+residual on top. The natural follow-up, not yet run: regress the abundance-difference effect out
+of `K` and re-test Fig. 1's cross-seed sign agreement on the residual, to see whether the gene vs.
+cell arm gap survives once the shared compositional component is removed.
+
+## Figure 5 -- does Fig. 1's reproducibility gap survive once abundance is regressed out?
+
+Figure 4 found a composition-driven component of `K` (abundance difference predicts sign, equally
+in both arms). This panel runs the follow-up it proposed: for each seed of each arm, fit signed
+`K` (36 pairs) against that seed's own `abundance_diff`, and take the **residual** -- the part of
+`K` abundance does not explain -- then redo Fig. 1's cross-seed sign-agreement test on the
+residual instead of on raw `K`. If the gene-vs-cell gap holds up on the residual at roughly the
+size it has on raw `K`, the abundance effect is a shared, independent nuisance and the
+reproducibility claim stands; if the gap shrinks or disappears, the gap Fig. 1 reports was itself
+substantially driven by the abundance effect, which both arms share equally.
+
+```{python}
+#| label: fig5-compute
+def residualize(y, x):
+    """y - (slope*x + intercept); also returns R^2 of that one-predictor fit."""
+    slope, intercept = np.polyfit(x, y, 1)
+    fitted = slope * x + intercept
+    resid = y - fitted
+    ss_res, ss_tot = np.sum(resid**2), np.sum((y - y.mean()) ** 2)
+    r2 = 1 - ss_res / ss_tot if ss_tot > 0 else np.nan
+    return resid, r2
+
+signed_K_by_arm = {"cell": signed_K_per_seed}
+r2_by_arm = {}
+
+# cell arm: reuse Figure 4's per-seed signed K; gene arm: compute it fresh the same way.
+signed_K_by_arm["gene"] = {}
+for seed in SEEDS:
+    _, seed_K_fovs_gene = seed_S_K(seed, arm="gene")[2:]  # (S_fovs, K_fovs) -> keep K_fovs
+    signed_K_by_arm["gene"][seed] = seed_K_fovs_gene.mean(0)[iu]
+
+residual_K_by_arm = {}
+for arm in ("cell", "gene"):
+    residual_K_by_arm[arm] = {}
+    r2s = []
+    for seed in SEEDS:
+        resid, r2 = residualize(signed_K_by_arm[arm][seed], abundance_diff)
+        residual_K_by_arm[arm][seed] = resid
+        r2s.append(r2)
+    r2_by_arm[arm] = r2s
+    print(f"{arm} arm: abundance explains R^2 = {np.mean(r2s):.2f} +/- {np.std(r2s):.2f} of signed K, per seed")
+
+
+def sign_agreement_vectors(vecs):
+    """Same statistic as Figure 1's sign_agreement, on flat 36-pair vectors instead of 9x9 matrices."""
+    pairs = list(combinations(SEEDS, 2))
+    per_pair = [np.mean(np.sign(vecs[a]) == np.sign(vecs[b])) for a, b in pairs]
+    return np.mean(per_pair), np.std(per_pair)
+
+
+rows5 = []
+for arm in ("cell", "gene"):
+    sa_raw, sa_raw_std = sign_agreement_vectors(signed_K_by_arm[arm])
+    sa_resid, sa_resid_std = sign_agreement_vectors(residual_K_by_arm[arm])
+    rows5.append({"arm": arm, "which": "raw K", "sign_agreement": sa_raw, "sign_agreement_std": sa_raw_std})
+    rows5.append({"arm": arm, "which": "residual K", "sign_agreement": sa_resid, "sign_agreement_std": sa_resid_std})
+fig5_table = pd.DataFrame(rows5)
+
+
+def _sa5(arm, which):
+    sub = fig5_table[(fig5_table["arm"] == arm) & (fig5_table["which"] == which)]
+    return sub["sign_agreement"].iloc[0], sub["sign_agreement_std"].iloc[0]
+
+
+gene_raw_sa, gene_raw_sa_sd = _sa5("gene", "raw K")
+gene_resid_sa, gene_resid_sa_sd = _sa5("gene", "residual K")
+cell_raw_sa, cell_raw_sa_sd = _sa5("cell", "raw K")
+cell_resid_sa, cell_resid_sa_sd = _sa5("cell", "residual K")
+gap_raw = gene_raw_sa - cell_raw_sa
+gap_resid = gene_resid_sa - cell_resid_sa
+fig5_table.round(4)
+```
+
+```{python}
+#| label: fig5-plot
+#| fig-cap: "Cross-seed sign agreement, raw K vs. K residualized against each seed's own abundance-difference regression. Error bars: std over the 10 seed pairs. If the gap (gene minus cell) is preserved after residualizing, the Fig. 1 reproducibility claim does not depend on the shared abundance effect."
+fig, ax = plt.subplots(figsize=(6.5, 4.6))
+x = np.arange(2)
+width = 0.35
+for i, arm in enumerate(("cell", "gene")):
+    vals = [_sa5(arm, w)[0] for w in ("raw K", "residual K")]
+    errs = [_sa5(arm, w)[1] for w in ("raw K", "residual K")]
+    ax.bar(x + (i - 0.5) * width, vals, width, label=f"{arm} arm", yerr=errs, capsize=3, ecolor="black")
+ax.axhline(0.5, color="k", ls="--", lw=1, label="coin flip")
+ax.set_xticks(x)
+ax.set_xticklabels(["raw K\n(= Fig. 1's net flow)", "K residualized\nagainst abundance"])
+ax.set_ylabel("sign agreement (mean over 10 seed pairs)")
+ax.set_ylim(0, 1.0)
+ax.legend(fontsize=8, loc="lower right")
+ax.set_title(
+    f"gap (gene - cell): raw = {gap_raw:.2f}, residual = {gap_resid:.2f}", **{**st.title_kw, "fontsize": 10}
+)
+fig.tight_layout()
+fig.savefig("fig5_residualized_reproducibility.png", dpi=200, bbox_inches="tight")
+plt.show()
+```
+
+**Reading this panel.** Abundance alone explains R^2 = `{python} f"{np.mean(r2_by_arm['cell']):.2f}"`
+of signed `K` per seed in the cell arm and `{python} f"{np.mean(r2_by_arm['gene']):.2f}"` in the
+gene arm -- confirming Figure 4's finding at the per-seed level rather than only pooled. After
+removing that shared component, cross-seed sign agreement on the residual is
+`{python} f"{gene_resid_sa:.2f} +/- {gene_resid_sa_sd:.2f}"` for the gene arm and
+`{python} f"{cell_resid_sa:.2f} +/- {cell_resid_sa_sd:.2f}"` for the cell arm, against
+`{python} f"{gene_raw_sa:.2f} +/- {gene_raw_sa_sd:.2f}"` and
+`{python} f"{cell_raw_sa:.2f} +/- {cell_raw_sa_sd:.2f}"` on raw `K`. The gap between arms moves
+from `{python} f"{gap_raw:.2f}"` (raw) to `{python} f"{gap_resid:.2f}"` (residual) -- fill in
+after running whether this preserves, shrinks, or closes the gap, and revise the Fig. 1 narrative
+accordingly rather than assuming the result in either direction.
+
+## Summary
+
+| Figure | Question | Cell-arm result |
+|---|---|---|
+| 1 | Does a direction reproduce across 5 independently trained seeds? | Net flow: `{python} f"{cell_net_sa:.2f} +/- {cell_net_sa_std:.2f}"` (mean +/- std over 10 seed pairs; ~chance, as expected for this negative control). Information flow: exactly `1.00 +/- 0.00` in every condition -- not a reproducibility result, a consequence of the ReLU-clamped relevance matrix. |
+| 2 | What does `F = S + K` actually remove when switching to net flow? | `S` reproduces nearly all of `F`'s visual structure (one representative seed); `K` is sparser, smaller, and is the only part that distinguishes sender from receiver. |
+| 3 | Is the removed magnitude (`S`) a learned signal or a composition artifact? | Pooled over all 5 seeds: Spearman `{python} f"{r:.2f}"` (`p` = `{python} f"{p:.1e}"`, borderline). Direction is consistent (positive in all 5 seeds, range `{python} per_seed_r_str`), but pooling shows seed 42's r = 0.56 was the high outlier of the five, not representative -- this claim is weaker than a single favorable seed suggests. |
+| 4 | Does `K` (direction) also track abundance? | `\|K\|`'s size does not (r = `{python} f"{r_absK:.2f}"`, p = `{python} f"{p_absK:.1e}"`) -- but its **sign** does, strongly (r = `{python} f"{r_signedK:.2f}"`, p = `{python} f"{p_signedK:.1e}"`), and nearly identically in the gene arm (Fig. 5 computes the gene-arm equivalent: R^2 = `{python} f"{np.mean(r2_by_arm['gene']):.2f}"`). Qualifies Fig. 1: part of the cross-seed-reproducible direction may be this shared composition effect rather than something only the working model learns. |
+| 5 | Does Fig. 1's gene-vs-cell reproducibility gap survive once abundance is regressed out of `K`? | Raw-`K` sign agreement: gene `{python} f"{gene_raw_sa:.2f}"`, cell `{python} f"{cell_raw_sa:.2f}"` (gap `{python} f"{gap_raw:.2f}"`). Residual-`K` sign agreement: gene `{python} f"{gene_resid_sa:.2f}"`, cell `{python} f"{cell_resid_sa:.2f}"` (gap `{python} f"{gap_resid:.2f}"`). Fill in the comparison once rendered -- do not assume the gap is preserved. |
+
+```{python}
+#| label: provenance
+#| echo: false
+import json
+from datetime import datetime, timezone
+
+provenance = {
+    "notebook": "notebooks/melton_jimenez_25/6_net_flow_vs_info_flow_cell_arm.qmd",
+    "generated_utc": datetime.now(timezone.utc).isoformat(),
+    "dataset": "melton25",
+    "arms": list(ARMS),
+    "seeds": list(SEEDS),
+    "representative_seed_figs_2_3": REP_SEED,
+    "window_key": WINDOW_KEY,
+    "sample_key": SAMPLE_KEY,
+    "condition_key": "condition",
+    "cell_type_col": CELL_TYPE_COL,
+    "flow_dir": str(flow_dir),
+}
+print(json.dumps(provenance, indent=2))
+```

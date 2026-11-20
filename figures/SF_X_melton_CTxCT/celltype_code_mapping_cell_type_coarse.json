@@ -1,0 +1,24 @@
+{
+  "ct_to_code": {
+    "Acinar": 1,
+    "Alpha": 2,
+    "Beta": 3,
+    "Ductal": 4,
+    "Endocrine": 5,
+    "Endothelial": 6,
+    "Fibroblasts": 7,
+    "Immune": 8,
+    "Mast": 9
+  },
+  "code_to_ct": {
+    "1": "Acinar",
+    "2": "Alpha",
+    "3": "Beta",
+    "4": "Ductal",
+    "5": "Endocrine",
+    "6": "Endothelial",
+    "7": "Fibroblasts",
+    "8": "Immune",
+    "9": "Mast"
+  }
+}

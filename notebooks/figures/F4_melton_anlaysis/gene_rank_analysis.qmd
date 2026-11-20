@@ -1,0 +1,450 @@
+---
+title: "Gene rank analysis"
+subtitle: "Legnini et al. 2023, SHH condition"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    embed-resources: true
+    fig-format: png
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+jupyter: interscale
+---
+
+## Dependencies
+
+- the trained model `config_files/models.yml` names for `legnini23` (one sweep id, one seed)
+
+## Output
+
+- Gene rank analysis plot
+
+# Local and global gene loadings
+
+## Imports
+
+```{python}
+#| label: setup
+import sys
+from pathlib import Path
+
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+import numpy as np
+
+HERE = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd().resolve()
+# Walk up to the repo root instead of writing it out, so the notebook runs from its own
+# folder or from the repo root.
+REPO = next(p for p in (HERE, *HERE.parents) if (p / "src" / "configs" / "repro_config.py").is_file())
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))  # the ROOT, never REPO/"src" -- src/wandb.py shadows real wandb
+
+import gseapy as gp
+import pandas as pd
+import scanpy as sc
+import squidpy as sq
+
+import interscale as isc
+from interscale.evaluation import calculate_gene_ranks
+from interscale.pl import COLOR_OTHER, gene_ranks
+
+from src import load, load_sweep_models
+from src.decoder_stability import (
+    dim_embedding_adata,
+    dim_names,
+    local_global_split,
+    parse_dim_names,
+    plot_dim_top_genes_spatial,
+)
+from src.figure_style import INK_2  # the repo's neutral grey for figure furniture
+from src.gene_programs import plot_term_bars, top_terms
+
+```
+
+```{python}
+FIG_ID = "F4_melton_analysis"
+DATA = "melton25"
+TASK = "node_reg"  # cell-masking arm
+
+cfg = load(start=REPO)
+st = cfg.style             # applies figures/config.yml's rcParams: dpi, font, sizes, colors
+out = cfg.fig_dir(FIG_ID)
+data_cols = cfg.data(DATA)
+model_info = cfg.model(DATA)  # config_files/models.yml: the one checkpoint F3 is drawn from
+SEED = int(model_info["seed"])
+```
+
+## Load the model and the data
+
+```{python}
+#| label: load
+sweep = load_sweep_models(DATA, TASK, model_info["wandb_id"], seeds=[SEED])
+adata = sweep.read_adata()
+adata, model = sweep.run_inference(adata, SEED, prefix=f"{SEED}")
+print(sweep)  # the h5ad and the run id these panels are drawn from
+```
+
+
+
+## Leiden clustering of the embeddings
+
+Each embedding is clustered on its own, so cluster 3 of the local embedding and cluster 3 of the
+global one are unrelated. Clustering uses all 17 samples. Two panels are drawn from it: the representative FOVs
+`figures/config.yml` names, and one FOV drawn at random per slide and condition. The second
+checks that the clusters are not particular to the two representative FOVs.
+
+```{python}
+#| label: leiden
+
+extra_pylibs = str(cfg.path("extra_pylibs"))
+if extra_pylibs not in sys.path:
+    sys.path.append(extra_pylibs)
+
+LEIDEN_RESOLUTION = {"local": 1.0, "global": 0.5}
+N_NEIGHBORS = {"local": 16, "global": 128}
+EMBEDDINGS = {"local": f"{SEED}_local_emb", "global": f"{SEED}_global_emb"}
+
+for which, rep in EMBEDDINGS.items():
+    sc.pp.neighbors(adata, use_rep=rep, n_neighbors=N_NEIGHBORS[which], key_added=f"nn_{which}")
+    sc.tl.leiden(
+        adata,
+        resolution=LEIDEN_RESOLUTION[which],
+        neighbors_key=f"nn_{which}",
+        key_added=f"leiden_{which}",
+        flavor="igraph",  # leidenalg is the deprecated flavour as of scanpy 1.10
+        n_iterations=2,
+        directed=False,
+        random_state=SEED,
+    )
+    print(f"{which}: {adata.obs[f'leiden_{which}'].cat.categories.size} clusters")
+```
+
+```{python}
+#| label: leiden-spatial
+SPOT_SIZE = 10  # marker size; not an analysis parameter
+SLIDE_SEED = 0  # analysis parameter: fixes which FOV stands for each slide and condition
+
+# The three slides crossed with ND/T1D: melton25's finest recorded source unit, and what the
+# preprocessing scripts use as the donor proxy. Not `sample_key`, which is `slide_fov` -- 71
+# imaging tiles, too many to read as bars and not a sample.
+SLIDE_CONDITION = "slide_condition"
+sample_key = data_cols["sample_key"]
+
+# One example FOV per slide and condition, drawn at random: {slide: {condition: slide_fov}}.
+# Sorting before the draw is what makes it reproducible. Without it the pick follows adata's row
+# order, so a re-sort or a subset changes which FOV the panel shows under the same seed.
+# Outer keys are the `slide_condition` prefix (1, 2, 3), which is also the `slide_fov` prefix.
+# The `slide` column spells the same three slides `Run5211_S1`..`S3`, so it cannot key this dict.
+rng = np.random.default_rng(SLIDE_SEED)
+slides = {}
+for group, group_obs in adata.obs.groupby(SLIDE_CONDITION, observed=True):
+    slide, condition = str(group).split("_", 1)
+    slides.setdefault(slide, {})[condition] = str(rng.choice(sorted(group_obs[sample_key].unique())))
+
+print(slides)
+
+# The two FOVs the manuscript shows. `figures/config.yml` spells melton25's control key `Ctrl`,
+# while the condition column says `ND`.
+representative = [("ND", cfg.slides(DATA)["Ctrl"]), ("T1D", cfg.slides(DATA)["T1D"])]
+
+# The same panel across all three slides, slide-major, from the draw above.
+all_slides = [(f"slide {s} {c}", fov) for s, by_cond in slides.items() for c, fov in by_cond.items()]
+
+wheel = [mpl.colors.to_hex(c) for c in mpl.colormaps[st.palette("categorical")].colors]
+
+
+def plot_leiden_spatial(panels, panel_width=5.5):
+    """Draw the leiden clusters of each embedding on one FOV per panel.
+
+    Parameters
+    ----------
+    panels
+        ``(label, slide_fov)`` pairs, one per column, in the order they are drawn.
+    panel_width
+        Width of a single column, in inches.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        One row per entry of ``EMBEDDINGS``, one column per panel.
+    """
+    fig, axes = plt.subplots(2, len(panels), figsize=(panel_width * len(panels), 10), squeeze=False)
+    for row, which in enumerate(EMBEDDINGS):
+        key = f"leiden_{which}"
+        n_clusters = adata.obs[key].cat.categories.size
+        # One colour per cluster, cycled when there are more clusters than the palette has colours.
+        adata.uns[f"{key}_colors"] = [wheel[i % len(wheel)] for i in range(n_clusters)]
+        for col, (label, fov) in enumerate(panels):
+            sq.pl.spatial_scatter(
+                adata,
+                library_key=sample_key,
+                library_id=fov,
+                color=key,
+                shape=None,
+                size=SPOT_SIZE,
+                frameon=False,
+                title=f"{which} embedding - {label} ({fov})",
+                # Every panel of a row shares one clustering, so only the last carries a legend.
+                legend_loc="right margin" if col == len(panels) - 1 else None,
+                fig=fig,
+                ax=axes[row, col],
+            )
+    return fig
+```
+
+The representative FOVs, as the manuscript shows them.
+
+```{python}
+#| label: leiden-spatial-representative
+fig = plot_leiden_spatial(representative)
+fig.savefig(out / "img" / "emb_dim_leiden_cluster" / "leiden_local_global_spatial.png", bbox_inches="tight")
+```
+
+One random FOV per slide and condition, six panels, same clustering.
+
+```{python}
+#| label: leiden-spatial-all-slides
+fig = plot_leiden_spatial(all_slides)
+fig.savefig(
+    out / "img" / "emb_dim_leiden_cluster" / "leiden_local_global_spatial_all_slides.png",
+    bbox_inches="tight",
+)
+```
+
+
+
+The first two columns read down a bar: what each condition and each `slide_condition` group is
+made of. The last two read the other way, how much of each cluster comes from each condition and
+from each group. A cluster the model learned as an overarching program is spread across all six
+groups in the fourth column, roughly in proportion to group size; a cluster that belongs to one
+slide or one condition is a single wide block.
+
+```{python}
+#| label: leiden-composition
+condition_key = data_cols["condition_key"]
+conditions = list(adata.obs[condition_key].cat.categories)
+condition_colors = [st.palette(DATA)["condition"][c] for c in conditions]
+
+# Groups ordered by condition, so a condition-specific cluster reads as one block.
+slide_order = (
+    adata.obs[[SLIDE_CONDITION, condition_key]]
+    .drop_duplicates()
+    .sort_values([condition_key, SLIDE_CONDITION])[SLIDE_CONDITION]
+    .tolist()
+)
+# A second qualitative map, so group colours are never confused with the cluster colours. The six
+# picks are spread across the whole map: tab20b runs in families of four, so taking the first six
+# would put most groups in one colour family and invite reading the family as the condition.
+_alt = mpl.colormaps[st.palette("categorical_alt")]
+slide_colors = [mpl.colors.to_hex(_alt(i / max(len(slide_order) - 1, 1))) for i in range(len(slide_order))]
+
+
+def composition(rows, columns, row_order, column_order):
+    """Fraction of each `rows` group's cells falling in each `columns` category."""
+    return pd.crosstab(adata.obs[rows], adata.obs[columns], normalize="index").reindex(
+        index=row_order, columns=column_order, fill_value=0
+    )
+
+
+fig, axes = plt.subplots(2, 4, figsize=(18, 9), gridspec_kw={"width_ratios": [1, 2, 3, 3]})
+for row, which in enumerate(EMBEDDINGS):
+    key = f"leiden_{which}"
+    clusters = list(adata.obs[key].cat.categories)
+    cluster_colors = list(adata.uns[f"{key}_colors"])  # the colours the spatial panels use
+
+    by_condition = composition(condition_key, key, conditions, clusters)
+    by_slide = composition(SLIDE_CONDITION, key, slide_order, clusters)
+    per_cluster_condition = composition(key, condition_key, clusters, conditions)
+    per_cluster_slide = composition(key, SLIDE_CONDITION, clusters, slide_order)
+
+    for col, (frame, colors, xlabel) in enumerate(
+        [
+            (by_condition, cluster_colors, "condition"),
+            (by_slide, cluster_colors, SLIDE_CONDITION),
+            (per_cluster_condition, condition_colors, f"leiden_{which}"),
+            (per_cluster_slide, slide_colors, f"leiden_{which}"),
+        ]
+    ):
+        ax = axes[row, col]
+        frame.plot(kind="bar", stacked=True, color=colors, width=0.85, rot=90, legend=False, ax=ax)
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel("fraction of cells" if col == 0 else "")
+        ax.set_ylim(0, 1)
+        ax.margins(x=0.01)
+    axes[row, 0].set_title(f"{which} embedding", **st.title_kw)
+
+    axes[row, 1].legend(
+        title=f"leiden_{which}", bbox_to_anchor=(1.0, 1.0), loc="upper left", ncol=2, **st.legend_kw
+    )
+    axes[row, 2].legend(title=condition_key, bbox_to_anchor=(1.0, 1.0), loc="upper left", **st.legend_kw)
+    axes[row, 3].legend(title=SLIDE_CONDITION, bbox_to_anchor=(1.0, 1.0), loc="upper left", **st.legend_kw)
+
+fig.tight_layout()
+fig.savefig(out / "leiden_composition.png", bbox_inches="tight")
+```
+
+## Gene rank analysis
+
+Rank the genes by the metric this checkpoint was selected on. `calculate_gene_ranks` names its
+per-gene metrics after the validation metrics logged in training, so the only translation needed
+is dropping the `val_` and `masked_` prefixes.
+
+```{python}
+#| label: metric
+# Not exported from interscale.evaluation yet: ("r2", "pearson_corr", "concordance_corr",
+# "cosine_similarity").
+from interscale.evaluation._gene_rank_analysis import GENE_RANK_METRICS
+
+trial = sweep.cfg_for(SEED)
+monitor = trial.optim.monitor
+
+# val_r2 and val_masked_r2 score the same quantity on different entries, so both map to "r2".
+base = monitor.split("_", 1)[1].removeprefix("masked_")
+if base not in GENE_RANK_METRICS:
+    raise ValueError(
+        f"the checkpoint was selected on {monitor}, which has no per-gene form. "
+        f"Set GENE_METRIC by hand to one of {GENE_RANK_METRICS}."
+    )
+GENE_METRIC = base
+print(f"selected on {monitor} -> ranking genes by {GENE_METRIC}")
+```
+
+### All samples, across conditions
+
+One panel per metric in `GENE_RANK_METRICS`, each saved as
+`<metric>_gene_ranks_scale.png`. The ranks come from the training split only, so the
+comparison is not read off cells the decoders were selected on.
+
+```{python}
+#| label: gene-ranks
+GENE_RANK_DIR = out / "img" / "gene_ranks"
+GENE_RANK_DIR.mkdir(parents=True, exist_ok=True)
+
+train = adata[adata.obs["split"] == "train"]
+for metric in GENE_RANK_METRICS:
+    merged_df = calculate_gene_ranks(
+        train,
+        layer_key=data_cols["layer_key"],
+        layers_local_pred=f"{SEED}_y_pred_local",
+        layers_global_pred=f"{SEED}_y_pred_global",
+        metric=metric,
+    )
+    print(f"{metric}: {len(merged_df)} genes")
+    # `gene_ranks` titles every panel the same, so the metric goes in the title as well as the
+    # filename -- four otherwise identical scatter plots are unreadable apart.
+    ax = gene_ranks(merged_df, show=False)
+    ax.set_title(f"Gene prediction rank: local vs. global - {metric}", **st.title_kw)
+    ax.figure.savefig(GENE_RANK_DIR / f"{metric}_gene_ranks_scale.png", bbox_inches="tight")
+    plt.show()
+```
+
+### T1D vs ND, per decoder
+
+The panel above ranks genes over both conditions at once. This one ranks them inside each
+condition separately and plots one condition's ranks against the other's, so a gene far off the
+diagonal is predicted well under one condition and poorly under the other. One figure per metric,
+the local decoder on the left and the global one on the right, saved as
+`<metric>_gene_ranks_condition.png`.
+
+```{python}
+#| label: gene-ranks-condition
+TOP_N = 5  # analysis parameter: genes labelled per direction and panel
+
+condition_palette = st.palette(DATA)["condition"]
+
+
+def condition_rank_table(cells, metric, conditions):
+    """Rank every gene inside each condition on its own, for both decoders.
+
+    Parameters
+    ----------
+    cells
+        Cells to rank over. Must carry both prediction layers and ``condition_key``.
+    metric
+        One of ``GENE_RANK_METRICS``.
+    conditions
+        The two conditions to compare, in x, y order.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per gene, with a ``"<decoder> <condition>"`` rank column per combination.
+    """
+    table = None
+    for condition in conditions:
+        ranks = calculate_gene_ranks(
+            cells[cells.obs[condition_key] == condition],
+            layer_key=data_cols["layer_key"],
+            layers_local_pred=f"{SEED}_y_pred_local",
+            layers_global_pred=f"{SEED}_y_pred_global",
+            metric=metric,
+        )
+        ranks = ranks[["gene", "Local Rank", "Global Rank"]].rename(
+            columns={"Local Rank": f"local {condition}", "Global Rank": f"global {condition}"}
+        )
+        table = ranks if table is None else table.merge(ranks, on="gene", how="inner")
+    return table
+
+
+def plot_condition_ranks(table, conditions, metric, top_n=TOP_N):
+    """Scatter one condition's gene ranks against the other's, one panel per decoder.
+
+    Parameters
+    ----------
+    table
+        The frame :func:`condition_rank_table` returns.
+    conditions
+        The two conditions, in x, y order.
+    metric
+        The metric the ranks come from, for the panel titles.
+    top_n
+        Genes labelled per direction and panel.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        One panel per decoder.
+    """
+    fig, axes = plt.subplots(1, 2, figsize=(14, 7))
+    for ax, which in zip(axes, ("local", "global")):
+        x_col, y_col = f"{which} {conditions[0]}", f"{which} {conditions[1]}"
+        ax.scatter(table[x_col], table[y_col], alpha=0.5, color=COLOR_OTHER, label="all genes")
+
+        # The rank difference is positive for genes the first condition predicts better, so its
+        # two ends are the genes each condition carries.
+        difference = table[x_col] - table[y_col]
+        for condition, picks in (
+            (conditions[0], table.loc[difference.nlargest(top_n).index]),
+            (conditions[1], table.loc[difference.nsmallest(top_n).index]),
+        ):
+            colour = condition_palette[condition]
+            ax.scatter(picks[x_col], picks[y_col], color=colour, zorder=3, label=f"better in {condition}")
+            for _, row in picks.iterrows():
+                ax.annotate(
+                    row["gene"],
+                    xy=(row[x_col], row[y_col]),
+                    xytext=(5, 5),
+                    textcoords="offset points",
+                    fontsize=st.label_fontsize,
+                    color=colour,
+                )
+
+        lo, hi = table[[x_col, y_col]].to_numpy().min(), table[[x_col, y_col]].to_numpy().max()
+        ax.plot([lo, hi], [lo, hi], linestyle="--", color=INK_2, alpha=0.6)
+        ax.set_xlabel(f"rank - {conditions[0]}")
+        ax.set_ylabel(f"rank - {conditions[1]}")
+        ax.set_title(f"{which} decoder - {metric}", **st.title_kw)
+    axes[-1].legend(bbox_to_anchor=(1.02, 1.0), loc="upper left", **st.legend_kw)
+    fig.tight_layout()
+    return fig
+
+
+for metric in GENE_RANK_METRICS:
+    table = condition_rank_table(train, metric, conditions)
+    fig = plot_condition_ranks(table, conditions, metric)
+    fig.savefig(GENE_RANK_DIR / f"{metric}_gene_ranks_condition.png", bbox_inches="tight")
+```

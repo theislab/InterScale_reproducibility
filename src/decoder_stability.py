@@ -26,6 +26,7 @@ comparison      :func:`plot_membership`, :func:`intersection_by_k`,
                 :func:`local_global_split`
 dim vs. gene    :func:`dim_embedding_adata`, :func:`dim_names`, :func:`parse_dim_names`,
                 :func:`top_genes_per_dim`, :func:`plot_dim_gene_spatial`
+dim as anchor   :func:`normalize_dim`, :func:`plot_dim_var_by_distance`
 """
 
 from __future__ import annotations
@@ -37,21 +38,22 @@ from itertools import combinations
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
-import seaborn as sns
-from scipy.sparse import issparse
-
 import interscale
 from interscale.config.registry import resolve_config
 from interscale.config.sweep import apply_sweep_config
 from interscale.evaluation import calculate_dim_importance, gene_loadings, get_genes_dim
 from interscale.tl.utils import set_full_reproducibility
 
+import numpy as np
+import pandas as pd
+from scipy.sparse import issparse
+
+import matplotlib.pyplot as plt
+import seaborn as sns
+
 # Re-exported so a notebook needs one import line, not two. `expected_intersection` is the
 # closed-form null mean; `intersection_tail_probability` turns it into a p-value.
-from src.utils import expected_intersection, intersection_tail_probability  # noqa: F401
+from src.utils import expected_intersection, intersection_tail_probability
 
 __all__ = [
     "build_cfg",
@@ -71,6 +73,8 @@ __all__ = [
     "parse_dim_names",
     "top_genes_per_dim",
     "plot_dim_gene_spatial",
+    "normalize_dim",
+    "plot_dim_var_by_distance",
     "expected_intersection",
     "intersection_tail_probability",
     "GROUP_COLORS",
@@ -351,11 +355,7 @@ def run_seed_inference(
 
         rows = []
         for split in SPLITS:
-            cells = (
-                slice(None)
-                if split == "all"
-                else (adata.obs[cfg.dataset.split_key] == split).to_numpy()
-            )
+            cells = slice(None) if split == "all" else (adata.obs[cfg.dataset.split_key] == split).to_numpy()
             for decoder in decoders:
                 rows.append(
                     pd.DataFrame(
@@ -389,9 +389,7 @@ def run_seed_inference(
 
     if verbose and seeds:
         s0 = seeds[0]
-        print(
-            f"\nembeddings: local {local_emb[s0].shape}, global {global_emb[s0].shape} per seed"
-        )
+        print(f"\nembeddings: local {local_emb[s0].shape}, global {global_emb[s0].shape} per seed")
     return adata, models, local_emb, global_emb, performance
 
 
@@ -486,9 +484,7 @@ def collect_gene_sets(
        cell-for-cell under the default.
     """
     if standardize_local_by not in ("local", "global"):
-        raise ValueError(
-            f'standardize_local_by must be "local" or "global", not {standardize_local_by!r}'
-        )
+        raise ValueError(f'standardize_local_by must be "local" or "global", not {standardize_local_by!r}')
     if dims == "all":
         if n_embed is None:
             raise ValueError('dims="all" needs n_embed')
@@ -523,7 +519,7 @@ def collect_gene_sets(
             importance[which] = calculate_dim_importance(
                 adata,
                 which=which,
-                    prefix=seed,
+                prefix=seed,
                 mode="full",
                 use_ratio=True,
                 cumulative_cutoff=cumulative_cutoff,
@@ -586,8 +582,10 @@ def collect_gene_sets(
         if verbose:
             for which in ("local", "global"):
                 d = dims_used[which][seed]
-                print(f"seed {seed} {which:6s}: {len(dfs[which]):3d} genes off "
-                      f"{len(d)} dims {sorted(d)[:12]}{' ...' if len(d) > 12 else ''}")
+                print(
+                    f"seed {seed} {which:6s}: {len(dfs[which]):3d} genes off "
+                    f"{len(d)} dims {sorted(d)[:12]}{' ...' if len(d) > 12 else ''}"
+                )
 
     if empty:
         print(
@@ -622,10 +620,7 @@ def plot_membership(
     the default keeps the union, which also shows what the model found that the paper did not.
     """
     truth = set(map(str, true_genes))
-    sets = {
-        (str(labels[i]) if labels is not None else str(i)): set(map(str, df.index))
-        for i, df in enumerate(dfs)
-    }
+    sets = {(str(labels[i]) if labels is not None else str(i)): set(map(str, df.index)) for i, df in enumerate(dfs)}
     genes = set.union(truth, *sets.values())
     if only_truth:
         genes &= truth
@@ -634,8 +629,14 @@ def plot_membership(
     M.insert(0, truth_label, [g in truth for g in genes])
 
     ax = sns.heatmap(
-        M.astype(int), cmap="Greens", cbar=False, ax=ax, vmin=0, vmax=1,
-        linewidths=0.4, linecolor="white",
+        M.astype(int),
+        cmap="Greens",
+        cbar=False,
+        ax=ax,
+        vmin=0,
+        vmax=1,
+        linewidths=0.4,
+        linecolor="white",
     )
     ax.axvline(1, color="black", lw=2)
     runs = M.drop(columns=truth_label)
@@ -716,8 +717,7 @@ def plot_intersection_by_k(groups, pool, ax=None, log=False, colors=None):
         lo = np.clip(t.obs_mean - t.obs_sd, 0, None)
         ax.plot(t.k, t.obs_mean, "-o", color=col, lw=2, ms=5, label=f"{name} observed", zorder=3)
         ax.fill_between(t.k, lo, t.obs_mean + t.obs_sd, color=col, alpha=0.2, lw=0, zorder=2)
-        ax.plot(t.k, t.exp_mean, "--", color=col, lw=1.5,
-                label=f"{name} expected (P={P})", zorder=3)
+        ax.plot(t.k, t.exp_mean, "--", color=col, lw=1.5, label=f"{name} expected (P={P})", zorder=3)
 
     ax.set_xticks(sorted({k for t in out.values() for k in t.k}))
     ax.set_xlabel("number of seeds in the intersection (k)")
@@ -730,8 +730,7 @@ def plot_intersection_by_k(groups, pool, ax=None, log=False, colors=None):
     if log:
         ax.set_yscale("symlog", linthresh=0.1)
     ax.set_ylim(bottom=0)
-    ax.legend(fontsize=8, frameon=False, loc="upper left",
-              bbox_to_anchor=(1.02, 1.0), borderaxespad=0)
+    ax.legend(fontsize=8, frameon=False, loc="upper left", bbox_to_anchor=(1.02, 1.0), borderaxespad=0)
     ax.spines[["top", "right"]].set_visible(False)
     plt.tight_layout()
     return pd.concat(out, names=["group"]).reset_index(level=0)
@@ -751,27 +750,38 @@ def tail_prob_by_k(dfs, pool, ks=None, alternative="greater", n_iter=20_000, see
             obs = len(set.intersection(*(sets[i] for i in c)))
             recs.append(
                 intersection_tail_probability(
-                    sizes[list(c)], pool, obs,
-                    alternative=alternative, n_iter=n_iter, seed=seed,
+                    sizes[list(c)],
+                    pool,
+                    obs,
+                    alternative=alternative,
+                    n_iter=n_iter,
+                    seed=seed,
                 )
             )
         p = np.array([r["p_value"] for r in recs], float)
         fc = np.array([r["fold_change"] for r in recs], float)
-        rows.append({
-            "k": k, "n_subsets": len(recs),
-            "p_mean": p.mean(), "p_median": np.median(p),
-            "p_sd": p.std(ddof=1) if len(p) > 1 else 0.0,
-            "p_min": p.min(), "p_max": p.max(),
-            "obs_mean": np.mean([r["observed"] for r in recs]),
-            "exp_mean": np.mean([r["expected"] for r in recs]),
-            "fold_mean": np.mean(fc[np.isfinite(fc)]) if np.isfinite(fc).any() else np.inf,
-            "method": recs[0]["method"], "n_iter": recs[0]["n_iter"],
-        })
+        rows.append(
+            {
+                "k": k,
+                "n_subsets": len(recs),
+                "p_mean": p.mean(),
+                "p_median": np.median(p),
+                "p_sd": p.std(ddof=1) if len(p) > 1 else 0.0,
+                "p_min": p.min(),
+                "p_max": p.max(),
+                "obs_mean": np.mean([r["observed"] for r in recs]),
+                "exp_mean": np.mean([r["expected"] for r in recs]),
+                "fold_mean": np.mean(fc[np.isfinite(fc)]) if np.isfinite(fc).any() else np.inf,
+                "method": recs[0]["method"],
+                "n_iter": recs[0]["n_iter"],
+            }
+        )
     return pd.DataFrame(rows)
 
 
-def plot_tail_prob_by_k(groups, pool, ax=None, alpha=0.05, colors=None,
-                        alternative="greater", n_iter=20_000, seed=0, show_points=True):
+def plot_tail_prob_by_k(
+    groups, pool, ax=None, alpha=0.05, colors=None, alternative="greater", n_iter=20_000, seed=0, show_points=True
+):
     """p-value of the observed intersection under random selection, vs. number of seeds."""
     colors = GROUP_COLORS if colors is None else colors
     if ax is None:
@@ -789,8 +799,14 @@ def plot_tail_prob_by_k(groups, pool, ax=None, alpha=0.05, colors=None,
         ax.plot(t.k, t.p_mean, "-o", color=col, lw=2, ms=5, label=f"{name} observed", zorder=3)
         ax.fill_between(t.k, lo, t.p_mean + t.p_sd, color=col, alpha=0.2, lw=0, zorder=2)
         if show_points:
-            ax.scatter(np.repeat(t.k, 2), np.r_[t.p_min, t.p_max].reshape(2, -1).T.ravel(),
-                       color=col, s=10, marker="_", zorder=4)
+            ax.scatter(
+                np.repeat(t.k, 2),
+                np.r_[t.p_min, t.p_max].reshape(2, -1).T.ravel(),
+                color=col,
+                s=10,
+                marker="_",
+                zorder=4,
+            )
 
     ax.axhline(alpha, color="black", ls="--", lw=1.2, zorder=3, label=f"α = {alpha}")
     if floors:
@@ -802,10 +818,10 @@ def plot_tail_prob_by_k(groups, pool, ax=None, alpha=0.05, colors=None,
     ax.set_xticks(sorted({k for t in out.values() for k in t.k}))
     ax.set_xlabel("number of seeds in the intersection (k)")
     ax.set_ylabel(f"p ({alternative}) under random selection")
-    ax.set_title("Tail probability vs. number of seeds\n"
-                 "solid = mean over k-subsets, band = ± SD, ticks = min/max", fontsize=9)
-    ax.legend(fontsize=8, frameon=False, loc="upper left",
-              bbox_to_anchor=(1.02, 1.0), borderaxespad=0)
+    ax.set_title(
+        "Tail probability vs. number of seeds\n" "solid = mean over k-subsets, band = ± SD, ticks = min/max", fontsize=9
+    )
+    ax.legend(fontsize=8, frameon=False, loc="upper left", bbox_to_anchor=(1.02, 1.0), borderaxespad=0)
     ax.spines[["top", "right"]].set_visible(False)
     plt.tight_layout()
     return pd.concat(out, names=["group"]).reset_index(level=0)
@@ -953,8 +969,15 @@ def _spatial_panel(ax, coords, values, *, cmap, center, pct, size, cbar):
         vmax = vmin + 1e-9
 
     sc = ax.scatter(
-        coords[order, 0], coords[order, 1], c=v[order],
-        cmap=cmap, vmin=vmin, vmax=vmax, s=size, linewidths=0, rasterized=True,
+        coords[order, 0],
+        coords[order, 1],
+        c=v[order],
+        cmap=cmap,
+        vmin=vmin,
+        vmax=vmax,
+        s=size,
+        linewidths=0,
+        rasterized=True,
     )
     ax.set_aspect("equal")
     ax.set_axis_off()
@@ -1030,9 +1053,7 @@ def plot_dim_gene_spatial(
     ``(fig, table)``, where ``table`` has one row per drawn gene with its loading score and its
     correlation with the dimension.
     """
-    rows = parse_dim_names(panels) if all(isinstance(p, str) for p in panels) else [
-        (str(w), int(d)) for w, d in panels
-    ]
+    rows = parse_dim_names(panels) if all(isinstance(p, str) for p in panels) else [(str(w), int(d)) for w, d in panels]
     if not rows:
         raise ValueError("no panels to plot")
     missing = {w for w, _ in rows} - set(dfs)
@@ -1052,7 +1073,8 @@ def plot_dim_gene_spatial(
 
     n_cols = 1 + n_genes
     fig, axes = plt.subplots(
-        len(rows), n_cols,
+        len(rows),
+        n_cols,
         figsize=(n_cols * panel_size * (1.18 if cbar else 1.0), len(rows) * panel_size),
         squeeze=False,
     )
@@ -1119,10 +1141,16 @@ def plot_dim_gene_spatial(
             # loadings were fitted on, not over the slide drawn.
             sd_gene = float(np.nanstd(x_full, ddof=1)) if x_full.size > 1 else np.nan
             records.append(
-                {"which": which, "dim": dim, "rank": c + 1, "gene": gene,
-                 "loading": score, "pearson_r": r_pearson,
-                 "gene_sd": sd_gene,
-                 "loading_std": score / sd_gene if sd_gene and np.isfinite(sd_gene) else np.nan}
+                {
+                    "which": which,
+                    "dim": dim,
+                    "rank": c + 1,
+                    "gene": gene,
+                    "loading": score,
+                    "pearson_r": r_pearson,
+                    "gene_sd": sd_gene,
+                    "loading_std": score / sd_gene if sd_gene and np.isfinite(sd_gene) else np.nan,
+                }
             )
 
     head = title or (
@@ -1134,15 +1162,353 @@ def plot_dim_gene_spatial(
     # they are on the figure itself rather than in a notebook cell nobody exports.
     if caption:
         fig.text(
-            0.5, 0.004,
+            0.5,
+            0.004,
             "load = W[gene, dim] x SD(dim): change in the gene's PREDICTED log1p_norm expression per 1 SD of the "
             "dimension, from this decoder alone (a partial effect -- other dimensions also write to the gene).\n"
             "r = Pearson correlation between the gene's MEASURED expression and the dimension, over the cells "
             "drawn here. local idx = slope_local - slope_global of the Moran curve (>0 local, <0 tissue-scale); "
             "mean Moran I = its mean over k.",
-            ha="center", va="bottom", fontsize=6.5, color="#52514e", linespacing=1.5,
+            ha="center",
+            va="bottom",
+            fontsize=6.5,
+            color="#52514e",
+            linespacing=1.5,
         )
     fig.tight_layout(rect=(0.02, 0.035 if caption else 0, 1, 0.97))
     if save is not None:
         fig.savefig(save, bbox_inches="tight", dpi=300)
     return fig, pd.DataFrame(records)
+
+
+# ------------------------------------------------------------------------------------------
+# dimension as a graded anchor: expression by distance
+# ------------------------------------------------------------------------------------------
+
+# Where to find a squidpy checkout carrying the graded-anchor (`weights=`) work, used ONLY when
+# the installed squidpy predates it. $HOME is bind-mounted into the apptainer container, so this
+# path resolves identically inside and outside it. Delete this, and `_squidpy_graded` with it,
+# once `weights=` is released and the container is rebuilt.
+SQUIDPY_DEV_SRC = Path("~/1-Projects/squidpy/src")
+
+_VBD_DESIGN_KEY = "dim_var_by_distance"
+
+
+def _squidpy_graded(squidpy_src: str | Path | None = None):
+    """Import a squidpy whose :func:`squidpy.tl.var_by_distance` accepts ``weights``.
+
+    The anchor of a stock ``var_by_distance`` is *categorical* -- a label in ``.obs``. Anchoring on
+    an embedding dimension needs the *graded* anchor added by ``weights`` / ``weight_quantile`` /
+    ``n_weighted_neighbors``, which at the time of writing exists only in a local checkout: the
+    container image (``squidpy 1.8.4.dev42+g560cbae3c``) predates it.
+
+    .. warning::
+       When the installed squidpy lacks ``weights``, this purges ``squidpy`` from
+       :data:`sys.modules` so the checkout wins the next import. Modules that already did
+       ``import squidpy`` -- ``interscale.tl.moran`` among them -- keep their reference to the old
+       object, so two squidpy instances then coexist. Both answer ``sq.gr.*`` the same way, which
+       is all those modules use, but do not rely on ``isinstance`` against squidpy classes
+       afterwards. Rebuilding the container removes the whole problem; this is a bridge, not a
+       design.
+
+    Parameters
+    ----------
+    squidpy_src
+        The checkout's ``src`` directory. ``None`` (default) uses :data:`SQUIDPY_DEV_SRC`.
+
+    Returns
+    -------
+    The ``squidpy`` module, guaranteed to accept ``weights``.
+    """
+    import importlib
+    import inspect
+    import sys
+
+    def has_weights(mod) -> bool:
+        return "weights" in inspect.signature(mod.tl.var_by_distance).parameters
+
+    import squidpy as sq
+
+    if has_weights(sq):
+        return sq
+
+    src = Path(SQUIDPY_DEV_SRC if squidpy_src is None else squidpy_src).expanduser()
+    if not (src / "squidpy" / "tl" / "_var_by_distance.py").is_file():
+        raise ImportError(
+            f"squidpy {getattr(sq, '__version__', '?')} at {sq.__file__} has no `weights` argument on "
+            f"tl.var_by_distance, and no checkout was found at {src}. A graded anchor cannot be built "
+            "without it -- point `squidpy_src` at a checkout that has it, or rebuild the container."
+        )
+
+    for name in [n for n in sys.modules if n == "squidpy" or n.startswith("squidpy.")]:
+        del sys.modules[name]
+    sys.path.insert(0, str(src))
+    sq = importlib.import_module("squidpy")
+    if not has_weights(sq):
+        raise ImportError(
+            f"{src} was put on sys.path but its tl.var_by_distance still has no `weights` argument "
+            f"(imported {sq.__file__}). That checkout predates the graded-anchor work."
+        )
+    return sq
+
+
+def normalize_dim(
+    adata,
+    seed,
+    dim: int,
+    *,
+    which: str = "local",
+    library_key: str | None = None,
+    pct: float = 99.0,
+    sign: str = "+",
+    key_added: str | None = None,
+) -> np.ndarray:
+    """One embedding dimension rescaled onto ``[-1, 1]`` with zero held fixed.
+
+    A latent dimension runs from some negative value to some positive one, and neither end means
+    anything on its own -- the scale differs between dimensions, between seeds and between slides.
+    Dividing by a percentile of ``|z|`` puts every dimension on one comparable axis while keeping
+    the two things that *do* carry meaning: the sign, and the location of zero.
+
+    The division is by ``p{pct}(|z|)``, not by ``max(|z|)``, so that a handful of extreme cells
+    cannot compress everything else toward zero; values past that percentile saturate at ``+/-1``.
+    This is the same symmetric-percentile convention :func:`plot_dim_gene_spatial` already uses for
+    the colour limits of its dimension panels, so a cell that reads as deep red there is a cell at
+    ``+1`` here.
+
+    Scaling is **linear and one-sided**: ``0`` maps to ``0`` and ``+0.5`` is half the strength of
+    ``+1`` on the same scale as ``-0.5``. The weaker pole therefore need not reach ``-1``; that
+    asymmetry is a property of the dimension, not something to normalise away.
+
+    Parameters
+    ----------
+    adata
+        Carries ``obsm[f"{seed}_{which}_emb"]``, i.e. :func:`run_seed_inference` has run.
+    seed
+        The seed whose embeddings to read.
+    dim
+        The latent dimension, **0-based** -- the same index :func:`collect_gene_sets` reports in
+        ``dims_used`` and :func:`dim_embedding_adata` writes as ``dim_{which}_{dim}``.
+    which
+        ``"local"`` or ``"global"``.
+    library_key
+        Column of ``.obs`` holding the slide. When given, the percentile is taken **within each
+        slide**, so slides of differing intensity map onto the same axis; this matches what
+        :func:`interscale.tl.find_anchor_cells` does with its quantile and what squidpy's graded
+        anchor does internally. ``None`` scales over all cells at once.
+    pct
+        Percentile of ``|z|`` that maps to ``1``.
+    sign
+        ``"+"`` leaves the dimension as it is; ``"-"`` negates it, which is how the negative pole
+        is made the anchor (squidpy clips negative weights to zero, so only the positive side of
+        whatever is handed over ever acts as an anchor).
+    key_added
+        When given, also writes the result to ``adata.obs[key_added]``.
+
+    Returns
+    -------
+    Array of length ``n_obs`` in ``[-1, 1]``. Non-finite input becomes ``0.0`` -- "no evidence of
+    the signal here", the reading squidpy's own weight handling takes.
+    """
+    if which not in ("local", "global"):
+        raise ValueError(f"`which` must be 'local' or 'global', got {which!r}")
+    if sign not in ("+", "-"):
+        raise ValueError(f"`sign` must be '+' or '-', got {sign!r}")
+    if not 0 < pct <= 100:
+        raise ValueError(f"`pct` must be in (0, 100], got {pct!r}")
+
+    key = f"{seed}_{which}_emb"
+    if key not in adata.obsm:
+        raise KeyError(f"{key!r} not in adata.obsm -- run run_seed_inference for seed {seed} first")
+    Z = np.asarray(adata.obsm[key], dtype=float)
+    dim = int(dim)
+    if not 0 <= dim < Z.shape[1]:
+        raise IndexError(f"dim {dim} out of range for {key!r} with {Z.shape[1]} dimensions")
+    z = Z[:, dim]
+
+    if library_key is None:
+        masks = [np.ones(z.shape, dtype=bool)]
+    else:
+        if library_key not in adata.obs:
+            raise KeyError(f"{library_key!r} not in adata.obs")
+        lib = np.asarray(adata.obs[library_key])
+        masks = [lib == value for value in pd.unique(lib)]
+
+    zn = np.zeros(z.shape, dtype=float)
+    for mask in masks:
+        zg = z[mask]
+        finite = zg[np.isfinite(zg)]
+        if finite.size == 0:
+            continue
+        hi = float(np.percentile(np.abs(finite), pct))
+        if not np.isfinite(hi) or hi <= 0:
+            # A dimension that is all-zero on this slide, or whose percentile lands on zero
+            # because most cells are: fall back to the max so the slide still contributes.
+            hi = float(np.max(np.abs(finite)))
+        if not np.isfinite(hi) or hi <= 0:
+            continue
+        zn[mask] = np.clip(np.nan_to_num(zg, nan=0.0, posinf=0.0, neginf=0.0) / hi, -1.0, 1.0)
+
+    if sign == "-":
+        zn = -zn
+    if key_added is not None:
+        adata.obs[key_added] = zn
+    return zn
+
+
+def plot_dim_var_by_distance(
+    adata,
+    seed,
+    dim: int,
+    dfs: Mapping[str, pd.DataFrame],
+    *,
+    which: str = "local",
+    n_genes: int = 5,
+    sign: str = "+",
+    library_key: str | None = None,
+    library_id: str | Sequence[str] | None = None,
+    layer_key: str = "log1p_norm",
+    spatial_key: str = "spatial",
+    pct: float = 99.0,
+    weight_quantile: float = 0.9,
+    n_weighted_neighbors: int = 10,
+    order: int = 5,
+    stack_vars: bool = False,
+    show_scatter: bool = True,
+    squidpy_src: str | Path | None = None,
+    save=None,
+    **kwargs,
+):
+    """Expression of a dimension's top genes against distance to where that dimension is strong.
+
+    :func:`plot_dim_gene_spatial` shows that a dimension and its genes sit in the same place. This
+    shows the *gradient*: the dimension, normalised by :func:`normalize_dim`, becomes a graded
+    anchor for :func:`squidpy.tl.var_by_distance`, and each of its top-loading genes is drawn
+    against distance from that anchor.
+
+    "Graded" is the point. A stock ``var_by_distance`` anchor is a category -- a cell either is or
+    is not an anchor. Here the cells above ``weight_quantile`` are anchors *weighted by how strongly
+    they express the dimension*, and a cell's distance is the weighted mean over its
+    ``n_weighted_neighbors`` nearest anchors, so a strong focus pulls harder than a weak one.
+
+    .. note::
+       Only the positive side of the normalised dimension anchors anything: squidpy clips negative
+       weights to zero. Pass ``sign="-"`` to anchor on the other pole, which is a second call and a
+       second figure, not a second line on this one.
+
+    Parameters
+    ----------
+    adata
+        Carries ``obsm[f"{seed}_{which}_emb"]``, ``obsm[spatial_key]`` and ``layers[layer_key]``.
+    seed, dim, which, sign, pct
+        Passed to :func:`normalize_dim`; ``dim`` is 0-based.
+    dfs
+        ``{"local": df_local, "global": df_global}`` for this seed, as
+        :func:`collect_gene_sets` returns them. ``dfs[which]`` is ranked by
+        :func:`top_genes_per_dim`, so this panel names the same genes
+        :func:`plot_dim_gene_spatial` puts in the row for this dimension.
+    n_genes
+        How many of that dimension's genes to draw. Keep it at or below the ``n_top`` that built
+        ``dfs``, or the extra genes were selected for some *other* dimension.
+    library_key, library_id
+        squidpy's pooling semantics, unchanged. ``library_key`` is the ``.obs`` column holding the
+        slide; ``library_id`` picks which slides contribute -- one id for a single slide, a list to
+        pool several, ``None`` for all of them. Distances are min-max normalised **within each
+        slide** by squidpy, which is what makes pooling legitimate: the x-axis is relative distance
+        across the slide, not micrometres. The raw micrometres survive in the returned table.
+    layer_key
+        Expression layer to plot. This matters more than it looks: ``squidpy.pl.var_by_distance``
+        has no ``layer`` argument and reads ``.X``, and the 4A notebooks set ``adata.X`` to
+        ``counts`` before inference. The genes are therefore copied out of ``layers[layer_key]``
+        into a temporary object, which also keeps squidpy from writing gene columns into ``adata``.
+    weight_quantile
+        Fraction of cells below the anchor cut, taken per slide over the clipped weights.
+    n_weighted_neighbors
+        Anchors averaged over per cell. ``1`` reduces to plain nearest-anchor distance.
+    order, stack_vars, show_scatter, kwargs
+        Passed to :func:`squidpy.pl.var_by_distance`. ``stack_vars=True`` puts every gene on one
+        axis; otherwise each gets its own panel.
+    squidpy_src
+        Forwarded to :func:`_squidpy_graded`.
+    save
+        Path to write the figure to, saved here rather than by squidpy so that a relative path is
+        not reinterpreted against ``scanpy.settings.figdir``.
+
+    Returns
+    -------
+    ``(fig, table)``. ``table`` is long-format, one row per (cell, gene), with ``obs``,
+    ``distance`` (slide-normalised, the x-axis as drawn), ``distance_raw`` (micrometres),
+    ``gene``, ``expression`` and ``loading`` -- the frame the panel was drawn from, ready to be
+    written beside it as the figure's csv.
+    """
+    import anndata as ad
+
+    sq = _squidpy_graded(squidpy_src)
+
+    dim = int(dim)
+    if which not in dfs:
+        raise KeyError(f"{which!r} not in dfs (keys {list(dfs)})")
+    if layer_key not in adata.layers:
+        raise KeyError(f"{layer_key!r} not in adata.layers (have {list(adata.layers)})")
+
+    weights = normalize_dim(adata, seed, dim, which=which, library_key=library_key, pct=pct, sign=sign)
+
+    top = top_genes_per_dim(dfs[which], dim, n_genes)
+    genes = [g for g in top.index if g in adata.var_names]
+    if not genes:
+        raise ValueError(
+            f"none of the top {n_genes} genes of dim_{which}_{dim} ({list(top.index)}) are in adata.var_names"
+        )
+    if len(genes) < len(top):
+        missing = [g for g in top.index if g not in adata.var_names]
+        print(f"    warning: dropping {len(missing)} gene(s) absent from adata.var_names: {missing}")
+
+    # `weights` makes `groups` purely a column name, so the distance column -- and therefore the
+    # `anchor_key` below -- carries the dimension's own `dim_{which}_{i}` name.
+    anchor = f"dim_{which}_{dim}" + ("_neg" if sign == "-" else "")
+
+    design = sq.tl.var_by_distance(
+        adata,
+        groups=anchor,
+        weights=weights,
+        weight_quantile=weight_quantile,
+        n_weighted_neighbors=n_weighted_neighbors,
+        library_key=library_key,
+        library_id=library_id,
+        spatial_key=spatial_key,
+        copy=True,
+    ).reindex(adata.obs_names)
+
+    X = adata[:, genes].layers[layer_key]
+    view = ad.AnnData(
+        X=np.asarray(X.todense() if issparse(X) else X, dtype=float),
+        obs=pd.DataFrame(index=adata.obs_names.copy()),
+        var=pd.DataFrame(index=pd.Index(genes, name=None)),
+    )
+    view.obsm[_VBD_DESIGN_KEY] = design
+
+    sq.pl.var_by_distance(
+        view,
+        var=genes,
+        anchor_key=anchor,
+        design_matrix_key=_VBD_DESIGN_KEY,
+        order=order,
+        stack_vars=stack_vars,
+        show_scatter=show_scatter,
+        **kwargs,
+    )
+    fig = plt.gcf()
+    if save is not None:
+        fig.savefig(save, bbox_inches="tight", dpi=300)
+
+    # `sq.pl.var_by_distance` appends one column per gene to the design matrix it was handed, so
+    # what comes back out of the view IS the plotted data -- distances and expression together.
+    drawn = view.obsm[_VBD_DESIGN_KEY]
+    id_cols = [c for c in drawn.columns if c not in genes]
+    table = (
+        drawn.reset_index(names="obs")
+        .melt(id_vars=["obs"] + id_cols, value_vars=genes, var_name="gene", value_name="expression")
+        .rename(columns={anchor: "distance", f"{anchor}_raw": "distance_raw"})
+    )
+    table["loading"] = table["gene"].map(top.to_dict())
+    return fig, table

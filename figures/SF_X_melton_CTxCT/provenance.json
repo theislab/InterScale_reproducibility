@@ -1,0 +1,32 @@
+{
+  "figure_id": "SF_X_melton_CTxCT",
+  "written_at": "2026-11-02T17:24:52+00:00",
+  "repo": {
+    "path": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/InterScale_reproducibility",
+    "git_sha": "268d4fb"
+  },
+  "interscale": {
+    "path": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/interscale",
+    "git_sha": "4363aea"
+  },
+  "registry": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/interscale/config_files/registry.yaml",
+  "style_config": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/InterScale_reproducibility/figures/config.yml",
+  "datasets": {
+    "melton25": "/lustre/groups/ml01/projects/2024_spatial_long_range_GT_francesca.drummer/data/melton25_pp.h5ad"
+  },
+  "params": {
+    "ct_key": "cell_type_coarse",
+    "sample_key": "slide_fov",
+    "spatial_key": "spatial",
+    "nbh_def": "radius",
+    "radius": 1000.0,
+    "n_permutations": 300,
+    "min_cell_count": 20,
+    "random_state": 0,
+    "slides": {
+      "Ctrl": "1_12",
+      "T1D": "1_10"
+    },
+    "shared_vmax": 147.91337568627887
+  }
+}

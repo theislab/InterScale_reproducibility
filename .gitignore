@@ -151,7 +151,10 @@ dmypy.json
 .out
 
 data/
-figures/
+# figures/ is NOT ignored: the per-figure analysis scripts live there, next to the panels
+# they produce. The outputs stay ignored by the extension rules above (*.png, *.pdf, *.csv,
+# *.h5ad, ...), so only .py/.yml/.md/.json under figures/ get tracked.
+figures/**/.ipynb_checkpoints/
 
 # OS specifics
 **.DS_Store

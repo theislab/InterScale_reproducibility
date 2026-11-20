@@ -1,0 +1,74 @@
+{
+  "figure_id": "SF_X_melton_CTxCT",
+  "written_at": "2026-11-02T16:25:25+00:00",
+  "repo": {
+    "path": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/InterScale_reproducibility",
+    "git_sha": "268d4fb"
+  },
+  "interscale": {
+    "path": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/interscale",
+    "git_sha": "4363aea"
+  },
+  "registry": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/interscale/config_files/registry.yaml",
+  "style_config": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/InterScale_reproducibility/figures/config.yml",
+  "datasets": {},
+  "params": {
+    "tool": "GITIII",
+    "in_dir": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/benchmarks/GITIII/cosmx_pancreas_run/results/cci_by_condition",
+    "sources": {
+      "ND_short": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/benchmarks/GITIII/cosmx_pancreas_run/results/cci_by_condition/signed_max_z_ND_short.csv",
+      "ND_long": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/benchmarks/GITIII/cosmx_pancreas_run/results/cci_by_condition/signed_max_z_ND_long.csv",
+      "T1D_short": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/benchmarks/GITIII/cosmx_pancreas_run/results/cci_by_condition/signed_max_z_T1D_short.csv",
+      "T1D_long": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/benchmarks/GITIII/cosmx_pancreas_run/results/cci_by_condition/signed_max_z_T1D_long.csv"
+    },
+    "metric": "r",
+    "buckets": [
+      "short",
+      "long"
+    ],
+    "r_min": 0.3,
+    "z_crit_bonferroni": 4.98162511190575,
+    "range_split_um": 100.0,
+    "order": [
+      "Acinar",
+      "Alpha",
+      "Beta",
+      "Ductal",
+      "Endocrine",
+      "Endothelial",
+      "Fibroblasts",
+      "Immune",
+      "Mast"
+    ],
+    "cell_type_colors": {
+      "Acinar": "#028E95",
+      "Alpha": "#f56d18",
+      "Beta": "#ff0000",
+      "Ductal": "#25e907",
+      "Endocrine": "#9c0101",
+      "Endothelial": "#ea7b95",
+      "Fibroblasts": "#f5d276",
+      "Immune": "#999999",
+      "Mast": "#0b559f"
+    },
+    "classes": {
+      "Endocrine": [
+        "Alpha",
+        "Beta",
+        "Endocrine"
+      ],
+      "Exocrine": [
+        "Acinar",
+        "Ductal"
+      ],
+      "Stromal": [
+        "Endothelial",
+        "Fibroblasts"
+      ],
+      "Immune": [
+        "Immune",
+        "Mast"
+      ]
+    }
+  }
+}

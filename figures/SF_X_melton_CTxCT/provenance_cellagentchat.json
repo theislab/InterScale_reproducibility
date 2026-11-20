@@ -1,0 +1,56 @@
+{
+  "figure_id": "SF_X_melton_CTxCT",
+  "written_at": "2026-11-02T16:25:20+00:00",
+  "repo": {
+    "path": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/InterScale_reproducibility",
+    "git_sha": "268d4fb"
+  },
+  "interscale": {
+    "path": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/interscale",
+    "git_sha": "4363aea"
+  },
+  "registry": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/interscale/config_files/registry.yaml",
+  "style_config": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/InterScale_reproducibility/figures/config.yml",
+  "datasets": {},
+  "params": {
+    "tool": "CellAgentChat",
+    "fov_root": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/benchmarks/CellAgentChat/cosmx_pancreas_run/fov_runs",
+    "sources": {
+      "ND_delta_10": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/benchmarks/CellAgentChat/cosmx_pancreas_run/fov_runs/1_12/cci_delta_10/1_interaction_matrix.csv",
+      "T1D_delta_10": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/benchmarks/CellAgentChat/cosmx_pancreas_run/fov_runs/1_10/cci_delta_10/1_interaction_matrix.csv",
+      "ND_delta_0.1": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/benchmarks/CellAgentChat/cosmx_pancreas_run/fov_runs/1_12/cci_delta_0p1/1_interaction_matrix.csv",
+      "T1D_delta_0.1": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/benchmarks/CellAgentChat/cosmx_pancreas_run/fov_runs/1_10/cci_delta_0p1/1_interaction_matrix.csv"
+    },
+    "conditions": {
+      "ND": "1_12",
+      "T1D": "1_10"
+    },
+    "deltas": [
+      10.0,
+      0.1
+    ],
+    "scale": "panel",
+    "canonical_order": [
+      "Alpha",
+      "Beta",
+      "Endocrine",
+      "Acinar",
+      "Ductal",
+      "Endothelial",
+      "Fibroblasts",
+      "Immune",
+      "Mast"
+    ],
+    "cell_type_colors": {
+      "Alpha": "#f56d18",
+      "Beta": "#ff0000",
+      "Endocrine": "#9c0101",
+      "Acinar": "#028E95",
+      "Ductal": "#25e907",
+      "Endothelial": "#ea7b95",
+      "Fibroblasts": "#f5d276",
+      "Immune": "#999999",
+      "Mast": "#0b559f"
+    }
+  }
+}

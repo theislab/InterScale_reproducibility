@@ -1,0 +1,22 @@
+{
+  "dataset": "legnini23",
+  "split": "val",
+  "baselines": {
+    "neighbour mean": {
+      "pearson_mean": 0.402281514712955,
+      "ccc_mean": 0.3552302153396774,
+      "r2_median": 0.15576191435293008,
+      "cosine_mean": 0.9032926151981739,
+      "genes_r_gt_02": 64,
+      "n_genes": 88
+    },
+    "constant (train mean profile)": {
+      "pearson_mean": null,
+      "ccc_mean": 0.0,
+      "r2_median": -0.004608950335072803,
+      "cosine_mean": 0.8531566417020868,
+      "genes_r_gt_02": 0,
+      "n_genes": 88
+    }
+  }
+}

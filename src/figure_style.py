@@ -70,21 +70,33 @@ class FigureStyle:
             {
                 "figure.dpi": g["dpi"],
                 "savefig.dpi": g["dpi_save"],
-                "font.family": g["font_family"],
+                # `font_family` goes at the HEAD of the sans-serif chain rather than into
+                # `font.family` directly. Pinning the family to a font the machine does not
+                # have makes matplotlib emit "findfont: Font family ['Arial'] not found"
+                # once per figure and fall back anyway; as a chain it resolves silently to
+                # the first font that exists. The apptainer container ships only DejaVu Sans.
+                "font.family": "sans-serif",
+                "font.sans-serif": [g["font_family"], *mpl.rcParamsDefault["font.sans-serif"]],
                 "font.size": self.font_size,
                 "axes.titlesize": g["title_fontsize"],
                 "axes.titleweight": g["title_fontweight"],
+                "axes.labelsize": self.label_fontsize,
+                "xtick.labelsize": self.label_fontsize,
+                "ytick.labelsize": self.label_fontsize,
                 "legend.fontsize": g["legend_fontsize"],
                 "legend.title_fontsize": g["legend_fontsize"],
                 "image.cmap": g["cmap"],
-                # Figure furniture, consistent across the repo.
+                # Figure furniture, consistent across the repo. `axis_color` in config.yml
+                # overrides the module greys for the frame, the ticks and the axis labels --
+                # `black` there is matplotlib's own default, i.e. what the notebooks drew. The
+                # greys stay the fallback, so a config without the key is unchanged.
                 "figure.facecolor": "white",
                 "axes.facecolor": "white",
-                "axes.edgecolor": GRID,
-                "axes.labelcolor": INK_2,
-                "text.color": INK,
-                "xtick.color": INK_2,
-                "ytick.color": INK_2,
+                "axes.edgecolor": g.get("axis_color") or GRID,
+                "axes.labelcolor": g.get("axis_color") or INK_2,
+                "text.color": g.get("axis_color") or INK,
+                "xtick.color": g.get("axis_color") or INK_2,
+                "ytick.color": g.get("axis_color") or INK_2,
                 "axes.spines.top": False,
                 "axes.spines.right": False,
             }
@@ -92,6 +104,15 @@ class FigureStyle:
         return self
 
     # -- text ---------------------------------------------------------------------------------
+
+    @property
+    def label_fontsize(self):
+        """Size for axis labels and tick labels, from ``plot_configs.general.label_fontsize``.
+
+        Falls back to the base body size when the config predates the key, so an older
+        ``config.yml`` keeps its previous appearance instead of silently shrinking.
+        """
+        return self.general.get("label_fontsize", self.font_size)
 
     @property
     def title_kw(self):

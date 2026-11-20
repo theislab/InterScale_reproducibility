@@ -17,7 +17,8 @@ import scanpy as sc
 import interscale
 from yacs.config import CfgNode as CN
 
-from interscale.config import load_config #, config_from_wandb_run
+from interscale.config import load_config
+from interscale.config.sweep import apply_sweep_config
 from interscale.tl.utils import get_model_filename_prefix
 
 # One source of truth for where the sweeps live. `Wandb_evaluation` used to hardcode the pair
@@ -628,6 +629,175 @@ def assert_cfg_matches_run(cfg, run, local_component: bool = True, global_compon
         )
 
 
+def _resolve_sweep_run_ids(api, sweep_id, entity, project):
+    """``{seed: run_id}`` for a seed sweep's finished runs.
+
+    The seed is read off the FLAT ``run.config["optim.seed"]``. The nested copy is the base
+    config for every trial (seed 44 throughout, on these sweeps) because ``wandb.init`` runs
+    before ``apply_sweep_config``.
+    """
+    resolved = {}
+    for run in api.sweep(f"{entity}/{project}/{sweep_id}").runs:
+        if run.state != "finished":
+            continue
+        seed = run.config.get("optim.seed")
+        if seed is None:
+            raise ValueError(
+                f"run {run.id} of sweep {sweep_id} has no flat 'optim.seed'; it is not a "
+                f"seed sweep, so pass run_ids={{seed: run_id}} explicitly"
+            )
+        if int(seed) in resolved:
+            raise ValueError(
+                f"sweep {sweep_id} has two finished runs for seed {seed} "
+                f"({resolved[int(seed)]}, {run.id}); pass run_ids= to say which to use"
+            )
+        resolved[int(seed)] = run.id
+    return resolved
+
+
+# The top-level sections `wandb.init(config=cfg)` uploads. Checked rather than assumed: a run
+# that is missing one of them would otherwise rebuild a config silently short of a whole
+# section, and yacs only objects at the first attribute something reads -- somewhere far from
+# here.
+_CFG_SECTIONS = ("dataset", "model", "optim")
+
+
+def cfg_from_run(run, models_dir=None, model_type: str = "CombinedModel"):
+    """Rebuild the config a sweep trial trained with, from the wandb run alone.
+
+    The registry route -- :func:`src.decoder_stability.build_cfg` -- resolves ``(dataset, task)``
+    today and reapplies by hand whatever the sweep is known to have pinned. That is only correct
+    while the caller knows the full pin list: the stage-2 seed sweeps pin 21 keys, and a config
+    built from registry defaults plus ``optim.n_epochs`` describes a different model entirely
+    (``n_embed`` 16 against 64, two GCN layers against one), which is what
+    :func:`assert_cfg_matches_run` raises on. It is also only correct while the registry has not
+    moved since training.
+
+    Nothing has to be known here. wandb stores both halves of the config and between them they
+    are the whole of it:
+
+    * the NESTED dict, from ``main_sweep.py``'s ``wandb.init(config=cfg)`` -- the complete yacs
+      config as resolved from the registry at TRAINING time, before the trial was applied. So it
+      carries the base values (``optim.seed`` 44 for every run of the sweep, ``n_epochs`` 100)
+      and everything the sweep never touched (``mask_strategy``, ``max_seq_len``, ``split_key``,
+      ``dual_decoder``).
+    * the FLAT dotted keys -- exactly the parameters the sweep varied, at this trial's values.
+
+    Applying the second onto the first is what ``main_sweep.py`` itself did, through this same
+    :func:`~interscale.config.sweep.apply_sweep_config`, so the result is the trial's config by
+    construction rather than by reconstruction. Verified against the registry route on all five
+    seeds of both ``pyao75av`` and ``wvnsqocz``: identical in every key but ``model.save``.
+
+    Parameters
+    ----------
+    run
+        A ``wandb.apis.public.Run``, e.g. ``wandb.Api().run(f"{entity}/{project}/{run_id}")``.
+    models_dir
+        Written to ``cfg.model.save``, with the trailing separator ``train/_training.py``'s
+        string concatenation needs. Left alone when omitted, in which case the config keeps the
+        path the TRAINING job wrote to -- which for these sweeps no longer exists, so pass the
+        artifact cache when anything downstream is going to read it.
+    model_type
+        Only consulted by ``apply_sweep_config``, to drop component keys this model type lacks
+        exactly as the training run dropped them.
+
+    Notes
+    -----
+    An ARM sweep cannot be rebuilt this way. Its coupled values are expanded inside the trial and
+    never round-trip through wandb -- only ``run.config["arm"]`` does -- so the nested copy is the
+    arm-less base config and nothing here can tell. ``_mask_cfg`` documents the same gap.
+    """
+    raw = dict(run.config)
+    nested = {k: v for k, v in raw.items() if "." not in k}
+    flat = {k: v for k, v in raw.items() if "." in k}
+
+    missing = [section for section in _CFG_SECTIONS if section not in nested]
+    if missing:
+        raise ValueError(
+            f"run {run.id} did not upload a full config: no {missing} section(s), only "
+            f"{sorted(nested)}. It predates `wandb.init(config=cfg)` in main_sweep.py, so the "
+            f"config it trained with cannot be recovered from the run -- resolve it from the "
+            f"registry instead (src.decoder_stability.build_cfg)."
+        )
+
+    cfg = CN(nested)
+    if flat:
+        # sweep_params=list(flat) rather than None: identical here, but it makes the call say
+        # that these keys are the authoritative list, so one that the model type drops is
+        # reported instead of quietly skipped.
+        cfg, _ = apply_sweep_config(
+            cfg, "hyperparmeter", flat, model_type=model_type, sweep_params=list(flat)
+        )
+
+    cfg.defrost()
+    if models_dir is not None:
+        cfg.model.save = str(models_dir).rstrip(os.sep) + os.sep
+    cfg.freeze()
+    return cfg
+
+
+def sweep_cfg_builder(
+    sweep_id: str,
+    models_dir=None,
+    *,
+    run_ids=None,
+    entity: str = WANDB_ENTITY,
+    project: str = WANDB_SWEEP_PROJECT,
+    model_type: str = "CombinedModel",
+    api=None,
+):
+    """``seed -> cfg`` builder reading each trial's own config off the sweep.
+
+    The companion of :func:`sweep_checkpoint_loader`, and meant to be used with it: that one
+    supplies the ``load_model=`` hook of :func:`src.decoder_stability.run_seed_inference`, this
+    one the ``cfg_for`` argument. Together they mean a seed-stability notebook names a set of
+    trained models by ``SWEEP_ID`` and nothing else -- the weights, the metrics and the config
+    all come from the same five runs, so none of the three can be swapped for another sweep's
+    without the other two following.
+
+    Every run is fetched once, here, rather than per ``cfg_for(seed)`` call: ``run_seed_inference``
+    asks for each seed's config twice over, and the notebook asks again for ``cfg0``.
+
+    Parameters
+    ----------
+    sweep_id
+        The sweep whose runs hold the configs, e.g. ``"pyao75av"``.
+    models_dir
+        Passed to :func:`cfg_from_run` as ``cfg.model.save``; normally the artifact cache.
+    run_ids
+        ``{seed: run_id}``. Resolved from the sweep when omitted. Pass
+        ``dict(zip(sweep_df["seed"].astype(int), sweep_df["id"]))`` -- the same mapping
+        :func:`sweep_checkpoint_loader` is given -- to keep the two from resolving it twice and
+        to guarantee they agree.
+    """
+    api = api or wandb.Api(timeout=60)
+
+    if run_ids is None:
+        run_ids = _resolve_sweep_run_ids(api, sweep_id, entity, project)
+    else:
+        run_ids = {int(seed): run_id for seed, run_id in run_ids.items()}
+    if not run_ids:
+        raise ValueError(f"sweep {entity}/{project}/{sweep_id} has no finished runs")
+
+    cfgs = {
+        seed: cfg_from_run(api.run(f"{entity}/{project}/{run_id}"), models_dir, model_type)
+        for seed, run_id in run_ids.items()
+    }
+
+    def cfg_for(seed):
+        seed = int(seed)
+        if seed not in cfgs:
+            raise KeyError(
+                f"sweep {sweep_id} has no finished run for seed {seed}; it has {sorted(cfgs)}"
+            )
+        return cfgs[seed].clone()
+
+    # Exposed so a notebook can print the mapping, or diff two seeds' configs.
+    cfg_for.run_ids = dict(run_ids)
+    cfg_for.cfgs = cfgs
+    return cfg_for
+
+
 def sweep_checkpoint_loader(
     sweep_id: str,
     artifact_dir,
@@ -672,23 +842,7 @@ def sweep_checkpoint_loader(
     artifact_dir = Path(artifact_dir)
 
     if run_ids is None:
-        resolved = {}
-        for run in api.sweep(f"{entity}/{project}/{sweep_id}").runs:
-            if run.state != "finished":
-                continue
-            seed = run.config.get("optim.seed")
-            if seed is None:
-                raise ValueError(
-                    f"run {run.id} of sweep {sweep_id} has no flat 'optim.seed'; it is not a "
-                    f"seed sweep, so pass run_ids={{seed: run_id}} explicitly"
-                )
-            if int(seed) in resolved:
-                raise ValueError(
-                    f"sweep {sweep_id} has two finished runs for seed {seed} "
-                    f"({resolved[int(seed)]}, {run.id}); pass run_ids= to say which to use"
-                )
-            resolved[int(seed)] = run.id
-        run_ids = resolved
+        run_ids = _resolve_sweep_run_ids(api, sweep_id, entity, project)
     else:
         run_ids = {int(seed): run_id for seed, run_id in run_ids.items()}
 

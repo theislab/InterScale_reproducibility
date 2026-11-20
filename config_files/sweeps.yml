@@ -1,0 +1,86 @@
+# Every wandb sweep/run id a figure script needs, in one place.
+#
+# These used to live as module-level constants (`SWEEP_ID = "z63vmk20"`) in individual scripts
+# and in notebook cells, so the same sweep was written out in several files and a superseded
+# one was indistinguishable from a current one. Read them with:
+#
+#   cfg.sweep("melton25", "component_ablation")           -> {'global_only': ..., 'local_global': ...}
+#   cfg.sweep("melton25", "component_ablation", "local_global")
+#
+# Keys are `dataset -> analysis -> arm`. Use `all` as the arm when an analysis has only one.
+# Dataset keys are the registry's (see interscale/config_files/registry.yaml); the loader
+# normalises the older spellings (Melton_Jimenez, cosmx, ...) onto them.
+
+entity: francesca-drummer
+project: InterScale_hyperparameter_sweep
+
+# Download cache for the checkpoints `src/sweep_models.py` reads out of a sweep, one subdirectory
+# per run id. It belongs here rather than in the registry because it holds wandb artifacts, not
+# results -- and because the runs' own `model.save` trees are exactly what it exists to outlive.
+artifact_cache: /lustre/groups/ml01/projects/2024_spatial_long_range_GT_francesca.drummer/wandb_artifacts
+
+sweeps:
+
+  melton25:
+    # Cell-type x cell-type net flow, GlobalModel vs CombinedModel.
+    component_ablation:
+      global_only: 5pk6w5t5
+      local_global: 5yluk4yv
+    # Trained on melton25.h5ad (979 genes). Cannot be loaded against melton25_pp.h5ad.
+    decoder_stability:
+      cell: f0ob49zb
+      gene: 4ztsppu8
+    # Retrains the gene arm on melton25_pp (678 genes); supersedes 4ztsppu8. There is no
+    # cell-masking seed sweep for melton25 yet.
+    decoder_stability_pp:
+      gene: k0y6dgk6
+    # STAGE 2 (robustness) seed sweeps on melton25_pp (678 genes), split_fov -- held-out FOVs, so
+    # every donor, condition and slide is in all three splits. Five seeds (40-44), CombinedModel,
+    # everything but optim.seed pinned to that arm's stage-1 winner. These carry the attention the
+    # interaction analysis reads; `decoder_stability*` above is the older, superseded pair.
+    #
+    #   gene  config_files/sweeps/seed_loss_pearson_melton25_gene.yaml, task node_reg_genemask
+    #         (400 epochs / patience 25, raised from stage 1 -- see that file's header)
+    #   cell  config_files/sweeps/seed_loss_pearson_melton25_cell.yaml, task node_reg
+    #
+    # READ THE CELL ARM AS A NEGATIVE CONTROL. Its own sweep yaml carries the banner "THIS ARM
+    # DOCUMENTS A NEGATIVE RESULT. IT IS NOT A MODEL FOR DOWNSTREAM SPATIAL CLAIMS": zero of the
+    # 60 stage-1 trials passed the calibration guard, and the configuration these five seeds carry
+    # reconstructs worse than the constant per-gene train mean (val_r2 -0.028 against -0.0007). It
+    # exists to put error bars on that failure. Anything derived from it -- information flow
+    # included -- is the flow of a model that does not reconstruct, which is useful as a floor to
+    # read the gene arm against and not as a finding.
+    seed_loss_pearson:
+      gene: 5i6bgrce
+      cell: p5q4yr1n
+    best_recon:
+      all: sio2fsjm
+    sliding_window:
+      all: z63vmk20
+    graph_class:
+      GNN: 6qip4qz4
+      InterScale: 8a7ycqw7
+      PCATransformer: 8v6uc6k4
+
+  legnini23:
+    seed_stability:
+      cell: ze40fzaz
+      gene: dty3dlk3
+    overlap_ladder:
+      all: ghyigj4d
+
+  chen22:
+    graph_class:
+      GNN: 39pecmnt
+      InterScale: tohmr60x
+      PCATransformer: 3pfj292b
+    node_class:
+      GNN: 8zpa634k
+      InterScale: 0vn9y1n5
+      PCATransformer: mg6bc24j
+
+  damond19:
+    graph_class:
+      GNN: pzz25qfw
+      InterScale: 8jvwjnba
+      PCATransformer: 463vbe99

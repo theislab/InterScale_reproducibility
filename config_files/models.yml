@@ -1,0 +1,30 @@
+# The one trained model used by default for each dataset's figures.
+#
+# Distinct from config_files/sweeps.yml: that file indexes many sweep IDs (each spanning
+# several seeds/arms) per analysis; this file names the ONE wandb id a figure should load by
+# default for a dataset -- the checkpoint most figures should use unless a script has a specific
+# reason to pick a different seed or arm out of a sweep.
+#
+# wandb_id may be a sweep id or a single run id: src/sweep_models.py's load_sweep_models()
+# resolves either (a sweep id selects one seed's run out of it via `seeds=`).
+#
+# Dataset keys are the registry's (see interscale/config_files/registry.yaml).
+
+models:
+
+  melton25:
+    # seed_loss_pearson sweep, cell-masking arm (config_files/sweeps.yml).
+    wandb_id: p5q4yr1n
+    seed: 40
+
+  legnini23:
+    wandb_id: <wandb_id>
+    seed: <seed>
+
+  chen22:
+    wandb_id: <wandb_id>
+    seed: <seed>
+
+  damond19:
+    wandb_id: <wandb_id>
+    seed: <seed>
