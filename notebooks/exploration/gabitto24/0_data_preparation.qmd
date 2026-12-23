@@ -1,0 +1,344 @@
+---
+title: "gabitto24 -- data preparation"
+subtitle: "SEA-AD middle temporal gyrus MERFISH (Gabitto et al. 2024): 64 sections, 27 donors"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    embed-resources: true
+    fig-format: png
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+jupyter: interscale
+---
+
+This notebook prepares the SEA-AD MTG MERFISH data for InterScale. It merges the 64 per-section
+SpatialData stores into one h5ad, plots five example sections, and counts the cells per section
+to decide whether the sections must be split into sliding windows before training.
+
+The input is the lamin collection `seaad-mtg-merfish` (`scverse/spatialdata-db`, uid
+`QZasqferJSQOWbel001M`). Each store holds one section: a cell-by-gene table of 140 genes and 40
+Blank control probes, and one circle per cell. The stores contain no images and no transcript
+coordinates. Input and output paths come from `config_files/paths.yml`.
+
+```{python}
+#| label: setup
+import sys
+from pathlib import Path
+
+import anndata as ad
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import spatialdata as sd
+from interscale.pp import sliding_window
+from matplotlib.lines import Line2D
+from matplotlib.patches import Rectangle
+
+# `__file__` exists when the code runs as a script but not in the notebook, so resolve both ways.
+HERE = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd().resolve()
+REPO = HERE.parents[2]  # notebooks/exploration/gabitto24/ -> repo root
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))  # the ROOT, never REPO/"src": src/wandb.py shadows real wandb
+
+from src import load
+
+cfg = load(start=HERE)
+st = cfg.style
+ZARR_DIR = cfg.path("gabitto24_zarr")
+H5AD_OUT = cfg.path("gabitto24_h5ad", must_exist=False)
+
+# obs columns of the source tables
+DONOR_KEY = "Donor_ID"
+CLASS_KEY = "seaad_class"
+ADNC_KEY = "Overall_AD_neuropathological_Change"
+SECTION_KEY = "section"  # added here: the store's sddb id
+
+# Analysis parameters
+# Largest number of cells per graph that any registered InterScale dataset trains on
+# (damond19_imc, max_seq_len 4606). The global component attends densely over a whole graph,
+# and tl/padding.py subsamples a larger graph down to max_seq_len every epoch instead of failing.
+MAX_SEQ_LEN_REF = 4606
+WINDOW_SIZES_UM = [500, 750, 1000, 1500, 2000]  # square windows, edge length in micrometres
+MIN_WINDOW_CELLS = 100  # windows below this are too small to be useful graphs
+WINDOW_SIZE_SHOW = 1000  # window size drawn over the largest section
+ADNC_ORDER = ["Not AD", "Low", "Intermediate", "High"]
+POINT_SIZE = 0.3
+```
+
+## 1. Merge the zarr stores into one h5ad
+
+Each store becomes one AnnData with these slots:
+
+- `X` and `layers["counts"]`: integer transcript counts per cell, rebuilt from the detected
+  transcripts. The source layer `csc_counts` is identical to `X` and is dropped.
+- `layers["lognorm"]`: `ln(counts / total * 1e4 + 1)`, as computed by spatialdata-db.
+- `layers["allen_counts"]`: the matrix as Allen deposited it, reordered to match `var`. It differs
+  from `X` by up to 42 counts per entry, so it is kept rather than dropped.
+- `obsm["spatial"]`: the cell centres in micrometres; the stores' transformation to the global
+  coordinate system is the identity.
+
+Cell ids repeat across sections, so every cell id is prefixed with its section id.
+
+```{python}
+#| label: convert
+manifest = pd.read_csv(ZARR_DIR / "manifest.csv").set_index("local")
+
+
+def section_to_anndata(path):
+    """Read one SpatialData store and return its AnnData and one row of section metadata."""
+    sdata = sd.read_zarr(path)
+    table = sdata.tables["table"]
+    circles = sdata.shapes["cell_circles"]
+    assert (circles.index.astype(str) == table.obs_names.astype(str)).all(), path
+    transform = sd.transformations.get_transformation(circles, to_coordinate_system="global")
+    assert isinstance(transform, sd.transformations.Identity), path
+
+    section = path.stem
+    source_features = list(table.uns["source_X_features"])
+    order = [source_features.index(g) for g in table.var_names]
+    adata = ad.AnnData(
+        X=table.X.astype(np.float32),
+        obs=table.obs.drop(columns=["region"]),
+        var=table.var.copy(),
+        layers={
+            "counts": table.X.astype(np.float32),
+            "lognorm": table.layers["lognorm"],
+            "allen_counts": table.obsm["source_X"][:, order],
+        },
+        obsm={"spatial": np.column_stack([circles.geometry.x, circles.geometry.y]).astype(np.float32)},
+    )
+    adata.obs["cell_radius"] = circles["radius"].to_numpy()
+    adata.obs[SECTION_KEY] = section
+    adata.obs_names = section + "_" + adata.obs_names.astype(str)
+
+    provenance = sdata.attrs["sddb_provenance"]["seaad"]
+    meta = {
+        "section": section,
+        "lamin_uid": manifest.loc[path.name, "uid"],
+        "section_label": provenance["section_label"],
+        "donor": provenance["donor_id"],
+        "specimen_barcode": provenance["specimen_barcode"],
+        "release": provenance["release"],
+        "n_cells": adata.n_obs,
+        "n_transcripts_unassigned": provenance["n_transcripts_unassigned"],
+    }
+    notes = {"lognorm_note": table.uns["lognorm_note"], "allen_counts_note": table.uns["source_X_note"]}
+    return adata, meta, notes
+
+
+paths = sorted(ZARR_DIR.glob("*.zarr"))
+parts, metas, notes = [], [], []
+for p in paths:
+    a, m, n = section_to_anndata(p)
+    parts.append(a)
+    metas.append(m)
+    notes.append(n)
+assert all(n == notes[0] for n in notes), "the layer notes differ between stores"
+
+adata = ad.concat(parts, join="inner", merge="same")
+del parts
+for col in adata.obs.columns[adata.obs.dtypes == object]:
+    adata.obs[col] = adata.obs[col].astype("category")
+adata.obs[SECTION_KEY] = adata.obs[SECTION_KEY].astype("category")
+
+adata.uns["sections"] = pd.DataFrame(metas).set_index("section")
+adata.uns.update(notes[0])
+adata.uns["source"] = {
+    "lamin_instance": "scverse/spatialdata-db",
+    "lamin_collection": "QZasqferJSQOWbel001M",
+    "doi": "10.1038/s41593-024-01774-5",
+}
+
+assert adata.n_obs == sum(m["n_cells"] for m in metas)
+assert adata.obs_names.is_unique
+assert adata.n_vars == 180
+assert np.array_equal(adata.X.data, np.round(adata.X.data))
+
+adata.write_h5ad(H5AD_OUT)
+print(f"wrote {H5AD_OUT}")
+adata
+```
+
+## 2. Five example sections
+
+One section per neuropathology level (ADNC, Overall AD neuropathological change) is shown,
+chosen as the section with the median cell count within that level, plus the largest section
+overall. Cells are coloured by SEA-AD class.
+
+```{python}
+#| label: section-table
+coords = pd.DataFrame(adata.obsm["spatial"], columns=["x", "y"], index=adata.obs_names)
+coords[SECTION_KEY] = adata.obs[SECTION_KEY].to_numpy()
+extent = coords.groupby(SECTION_KEY, observed=True).agg(
+    x_min=("x", "min"), x_max=("x", "max"), y_min=("y", "min"), y_max=("y", "max")
+)
+sections = adata.obs.groupby(SECTION_KEY, observed=True).agg(
+    donor=(DONOR_KEY, "first"), adnc=(ADNC_KEY, "first"), n_cells=(SECTION_KEY, "size")
+)
+sections["width_mm"] = (extent.x_max - extent.x_min) / 1000
+sections["height_mm"] = (extent.y_max - extent.y_min) / 1000
+sections["cells_per_mm2_bbox"] = sections.n_cells / (sections.width_mm * sections.height_mm)
+
+examples = []
+for level in ADNC_ORDER:
+    ranked = sections[sections.adnc == level].sort_values("n_cells")
+    examples.append(ranked.index[len(ranked) // 2])
+examples.append(next(s for s in sections.sort_values("n_cells", ascending=False).index if s not in examples))
+sections.loc[examples]
+```
+
+```{python}
+#| label: fig-examples
+#| fig-cap: "Five example sections, cells coloured by SEA-AD class. Axes in micrometres."
+
+
+def plot_sections(adata, sections, examples, palette):
+    """Scatter the cells of each example section, coloured by class; return the figure."""
+    fig, axes = plt.subplots(1, len(examples), figsize=(4.2 * len(examples), 5))
+    for ax, section in zip(axes, examples):
+        sub = adata[adata.obs[SECTION_KEY] == section]
+        colours = sub.obs[CLASS_KEY].astype(object).map(palette)
+        assert colours.notna().all(), f"{section}: class without a colour"
+        xy = sub.obsm["spatial"]
+        ax.scatter(xy[:, 0], xy[:, 1], c=colours.tolist(), s=POINT_SIZE, linewidths=0, rasterized=True)
+        ax.set_aspect("equal")
+        ax.invert_yaxis()
+        row = sections.loc[section]
+        ax.set_title(f"{row.donor}, ADNC {row.adnc}\n{section}, {row.n_cells:,} cells", **st.title_kw)
+    handles = [Line2D([], [], marker="o", linestyle="", color=c, label=k) for k, c in palette.items()]
+    fig.legend(handles=handles, loc="lower center", ncol=len(handles), **st.legend_kw)
+    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    return fig
+
+
+fig = plot_sections(adata, sections, examples, st.palette("gabitto24"))
+plt.show()
+```
+
+## 3. Cells per section: are sliding windows needed?
+
+```{python}
+#| label: cells-per-section
+n_over = int((sections.n_cells > MAX_SEQ_LEN_REF).sum())
+print(sections[["n_cells", "width_mm", "height_mm", "cells_per_mm2_bbox"]].describe().round(1).to_string())
+print(f"\n{n_over} of {len(sections)} sections have more than {MAX_SEQ_LEN_REF} cells.")
+```
+
+```{python}
+#| label: fig-cells-per-section
+#| fig-cap: "Cells per section. The line marks the largest graph size InterScale trains on in any registered dataset."
+
+
+def plot_cells_per_section(sections, reference):
+    """Bar chart of cells per section, sorted, with the reference graph size; return the figure."""
+    bar, line = st.sequential(3)[1], st.sequential(3)[2]
+    ordered = sections.sort_values("n_cells")
+    fig, ax = plt.subplots(figsize=(10, 3.5))
+    ax.bar(range(len(ordered)), ordered.n_cells, color=bar)
+    ax.axhline(reference, color=line, linestyle="--", label=f"max_seq_len reference ({reference})")
+    ax.set_xlabel("section (sorted by cell count)")
+    ax.set_ylabel("cells")
+    ax.set_xticks([])
+    ax.set_xlim(-1, len(ordered))
+    ax.legend(**st.legend_kw)
+    return fig
+
+
+fig = plot_cells_per_section(sections, MAX_SEQ_LEN_REF)
+plt.show()
+```
+
+Every section is larger than any graph InterScale has trained on, so the sections need to be
+split. The next cell tiles every section into square windows with `interscale.pp.sliding_window`,
+the same function used for `melton25_sw`, and reports the cells per window for each window size.
+Windows are laid over each section's bounding box, so windows at the tissue edge hold few cells.
+
+```{python}
+#| label: windows
+coords_only = ad.AnnData(obs=adata.obs[[SECTION_KEY]].copy(), obsm={"spatial": adata.obsm["spatial"]})
+window_counts, rows = {}, []
+for size in WINDOW_SIZES_UM:
+    # split_line=None: its default "h" trips an assertion whenever window_size is given
+    assignment = sliding_window(coords_only, library_key=SECTION_KEY, window_size=size, split_line=None, copy=True)
+    counts = assignment["sliding_window_assignment"].value_counts()
+    counts = counts[counts > 0]
+    window_counts[size] = counts
+    rows.append(
+        {
+            "window_um": size,
+            "n_windows": len(counts),
+            f"n_below_{MIN_WINDOW_CELLS}": int((counts < MIN_WINDOW_CELLS).sum()),
+            "median_cells": int(counts.median()),
+            "p95_cells": int(counts.quantile(0.95)),
+            "max_cells": int(counts.max()),
+            f"n_above_{MAX_SEQ_LEN_REF}": int((counts > MAX_SEQ_LEN_REF).sum()),
+        }
+    )
+window_table = pd.DataFrame(rows).set_index("window_um")
+window_table
+```
+
+```{python}
+#| label: fig-windows
+#| fig-cap: "Cells per window for each window size (log scale). Left: all windows with at least one cell. Right: the largest section tiled at the shown window size."
+
+
+def plot_windows(window_counts, coords, section, size, reference, minimum):
+    """Box plot of cells per window and one tiled section; return the figure."""
+    line, edge = st.sequential(3)[2], st.sequential(3)[1]
+    fig, (ax_box, ax_sec) = plt.subplots(1, 2, figsize=(12, 5), gridspec_kw={"width_ratios": [1.2, 1]})
+    sizes = list(window_counts)
+    ax_box.boxplot([window_counts[s].to_numpy() for s in sizes], tick_labels=[str(s) for s in sizes])
+    ax_box.axhline(reference, color=line, linestyle="--", label=f"max_seq_len reference ({reference})")
+    ax_box.axhline(minimum, color=edge, linestyle=":", label=f"{minimum} cells")
+    ax_box.set_yscale("log")
+    ax_box.set_xlabel("window edge (µm)")
+    ax_box.set_ylabel("cells per window")
+    ax_box.legend(**st.legend_kw)
+
+    xy = coords[coords[SECTION_KEY] == section]
+    ax_sec.scatter(xy.x, xy.y, s=POINT_SIZE, linewidths=0, color=edge, rasterized=True)
+    x0 = xy.x.min() - xy.x.min() % size
+    y0 = xy.y.min() - xy.y.min() % size
+    for xs in np.arange(x0, xy.x.max(), size):
+        for ys in np.arange(y0, xy.y.max(), size):
+            ax_sec.add_patch(Rectangle((xs, ys), size, size, fill=False, edgecolor=line, linewidth=0.6))
+    ax_sec.set_aspect("equal")
+    ax_sec.invert_yaxis()
+    ax_sec.set_title(f"{section}, {size} µm windows", **st.title_kw)
+    fig.tight_layout()
+    return fig
+
+
+largest = sections.n_cells.idxmax()
+fig = plot_windows(window_counts, coords, largest, WINDOW_SIZE_SHOW, MAX_SEQ_LEN_REF, MIN_WINDOW_CELLS)
+plt.show()
+```
+
+## Conclusion
+
+The numbers below are from the run on 2026-12-14.
+
+Sliding windows are needed. All 64 sections exceed the largest graph InterScale trains on
+(4,606 cells): the smallest section has 5,732 cells, the median 20,896 and the largest 64,448.
+Training on whole sections would make `tl/padding.py` subsample every section to `max_seq_len`
+in each epoch.
+
+1000 µm is the largest tested window size at which every window stays below 4,606 cells. It
+gives 3,143 windows with a median of 427 cells and a maximum of 2,317. At 1500 µm, 2 of 1,623
+windows exceed the reference (largest 5,163 cells), and at 2000 µm, 40 of 1,058 do.
+
+Three points remain open before the windows are written into the h5ad:
+
+1. At 1000 µm, 745 windows (24%) hold fewer than 100 cells. Most lie at the tissue edge, because
+   the windows tile the bounding box. `sliding_window(partial_window="merge")` or a minimum
+   cell count would remove them.
+2. The cortex is up to about 3.5 mm deep (`Depth_from_pia`), so a 1000 µm window does not span
+   all layers from pia to white matter. Whether the global component should see a full cortical
+   column decides between 1000 µm windows and larger windows with a higher `max_seq_len`.
+3. Several sections include large white-matter regions made up almost only of non-neuronal
+   cells, for example `sddb_dhoqpovvty` and `sddb_kfb5xsjy22`.

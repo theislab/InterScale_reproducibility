@@ -1,0 +1,82 @@
+{
+  "datasets": {
+    "legnini23": "Legnini et al., 2023",
+    "melton25": "Melton et al., 2025"
+  },
+  "E_values": [
+    16,
+    32,
+    64,
+    128
+  ],
+  "E_star": {
+    "legnini23": 16,
+    "melton25": 64
+  },
+  "seeds": [
+    40,
+    41,
+    42,
+    43,
+    44
+  ],
+  "fixed": "every hyperparameter except model.n_embed is copied from the E* sweep (radius, layers, heads, loss, learning rate, schedule, masking)",
+  "sweep_ids": {
+    "legnini23": {
+      "ne16": "txiad640",
+      "ne32": "wztx1br9",
+      "ne64": "9ksf2f51",
+      "ne128": "fbffh0xz"
+    },
+    "melton25": {
+      "ne16": "rn46znyl",
+      "ne32": "a4jvqr3c",
+      "ne64": "p5q4yr1n",
+      "ne128": "qu7rs8sp"
+    }
+  },
+  "masking": "cell masking (task node_reg)",
+  "loading_standardization": "S_gk = W_gk * sd(z_k) / sd(x_g); local loadings use the local embedding (local_latent_key='_local_emb'), global loadings the global embedding",
+  "dimension_selection": {
+    "rule": "calculate_dim_importance, mode='full', use_ratio=True",
+    "cumulative_cutoff": {
+      "legnini23": 0.4,
+      "melton25": 0.2
+    }
+  },
+  "top_k_rule": {
+    "n_top_per_dim": 5,
+    "rank_by": "loading_x_sd (|loading| x expression sd)",
+    "min_frac": 0.2,
+    "specificity_min": 1.5
+  },
+  "gene_selection_used": {
+    "name": "c_size_matched",
+    "rule": "permutation test of each (gene, selected dimension) pair, B=1000, marginal statistic, BH-FDR per dimension at 0.05; significant genes within the min_frac pool, cut by |loading| until the union reaches the top-K rule's set size",
+    "differs_from_manuscript": "the manuscript ranks by |loading| x sd without a significance filter; this rule keeps only genes whose association with the dimension survives a cell-permutation null"
+  },
+  "moran": {
+    "ks": [
+      4,
+      8,
+      16,
+      32,
+      64,
+      128
+    ],
+    "k_split": 16,
+    "graph": "knn",
+    "per_library": true,
+    "cells": {
+      "legnini23": "SHH",
+      "melton25": "T1D"
+    }
+  },
+  "nulls": {
+    "A": "size-matched sets drawn uniformly from the gene pool",
+    "B": "size-matched sets drawn with probability proportional to expression variance",
+    "n_draws": 1000,
+    "p": "(# null >= observed + 1) / (n_draws + 1)"
+  },
+  "r_local_global": "mean |Pearson r| over all (local dimension, global dimension) pairs, validation cells, best checkpoint"
+}

@@ -1,0 +1,148 @@
+---
+title: "Moran's I gene expression scale"
+subtitle: "Legnini et al. 2023, SHH condition"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    embed-resources: true
+    fig-format: png
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+jupyter: interscale-repro
+---
+
+# Moran's I scale analysis
+
+Goal: compute scale-dependent Moran's I for legnini23 (SHH condition) and plot it two ways —
+across all genes (top local/global genes highlighted), and restricted to the dorsoventral
+patterning gene set (Fig. 3B/3C).
+
+## Imports and config
+
+```{python}
+#| label: setup
+import sys
+from pathlib import Path
+
+import interscale as isc
+import scanpy as sc
+
+REPO = Path("/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/InterScale_reproducibility")
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))  # the ROOT, never REPO/"src" -- src/wandb.py shadows real wandb
+
+from src import load
+
+FIG_ID = "F3_legnini_analysis"
+DATA = "legnini23"
+
+cfg = load(start=REPO)
+st = cfg.style  # applies figures/config.yml's rcParams: dpi, font, sizes, title weight
+out = cfg.fig_dir(FIG_ID)
+data_cols = cfg.data(DATA)
+
+def save(ax, stem):
+    """Write a figure as .pdf (for the manuscript) and .png (for looking at)."""
+    for suffix in ("pdf", "png"):
+        ax.figure.savefig(out / f"{stem}.{suffix}", bbox_inches="tight")
+
+# Legend outside the axes, to the right, so it never covers a bar or a curve.
+LEGEND_KW = {"loc": "center left", "bbox_to_anchor": (1.0, 0.5)}
+
+# Analysis parameters. They define the analysis, so they live here, not in a config file.
+CONDITION = "SHH"
+KS = (4, 8, 16, 32, 64, 128)
+SPLIT = 16  # k <= SPLIT: local, k >= SPLIT: global
+GRAPH = "knn"
+N_TOP = 8  # top local / top global genes highlighted and labelled
+```
+
+## Load data
+
+```{python}
+#| label: load-data
+adata = sc.read_h5ad(cfg.dataset_path(DATA))
+adata_cond = adata[adata.obs[data_cols["condition_key"]] == CONDITION].copy()
+```
+
+```{python}
+from interscale.tl import radii_from_knn
+radii_from_knn(adata, library_key = data_cols["sample_key"])
+```
+
+## Compute Moran's I scale
+
+```{python}
+#| label: moran-scale
+isc.tl.moran_scale(
+    adata_cond,
+    ks=KS,
+    graph=GRAPH,
+    split=SPLIT,
+    library_key=data_cols["sample_key"],
+    layer=data_cols["layer_key"],
+    per_library=True,
+)
+# cfg.write_provenance(FIG_ID, datasets=[DATA], params={"ks": KS, "split": SPLIT, "graph": GRAPH})
+```
+
+## All genes
+
+```{python}
+#| label: moran-auc-all-genes
+ax = isc.pl.moran_auc(
+    adata_cond,
+    n_top=N_TOP,
+    title="Moran's I AUC, all genes",
+    legend_kw=LEGEND_KW,
+    save=out / "moran_auc_all_genes.png",
+)
+```
+
+```{python}
+#| label: moran-curves-all-genes
+ax = isc.pl.moran_curves(
+    adata_cond,
+    genes="both",
+    n_top=N_TOP,
+    title="Moran's I curves, top local/global genes",
+    legend_kw=LEGEND_KW,
+    save=out / "moran_curves_all_genes.png",
+)
+```
+
+## Dorsoventral gene selection
+
+```{python}
+#| label: gene-selection
+GENES = cfg.gene_set(DATA, "dorsoventral")  
+gene_colors = st.palette(DATA)["genes"]
+```
+
+```{python}
+#| label: moran-auc-dorsoventral
+ax = isc.pl.moran_auc(
+    adata_cond,
+    features=GENES,
+    n_top=2,
+    title="Moran's I AUC, dorsoventral genes",
+    legend_kw=LEGEND_KW,
+    save=out / "moran_auc_dorsoventral.png",
+)
+```
+
+```{python}
+#| label: moran-curves-dorsoventral
+ax = isc.pl.moran_curves(
+    adata_cond,
+    genes=GENES,
+    palette=gene_colors,
+    title="Moran's I curves, dorsoventral genes",
+    legend_kw=LEGEND_KW,
+    save=out / "moran_curves_dorsoventral.png",
+)
+```

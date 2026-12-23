@@ -1,0 +1,46 @@
+# Per-dataset obs column names used by downstream analyses (net flow, flow normalization, ...).
+#
+# These are analysis-level names, not training config. The sibling registry's
+# `dataset.sample_key` is the column used to build spatial windows AT TRAINING TIME (e.g.
+# melton25's sliding_window_square -- this file's `sliding_window`), not the same thing as this
+# file's `sample`, which is the physical tissue-section column (e.g. "slide_fov") that
+# downstream flow analyses aggregate windows back up to. Read via cfg.data(dataset).
+#
+# Dataset keys are the registry's (see interscale/config_files/registry.yaml).
+
+data:
+
+  melton25:
+    cell_type_key: cell_type_coarse
+    condition_key: condition
+    sample_key: slide_fov
+    window_key: sliding_window_square
+    layer_key: log1p_norm
+
+  legnini23:
+    cell_type_key: None
+    condition_key: condition
+    sample_key: sample
+    window_key: None
+    layer_key: log1p_norm
+
+  chen22:
+    cell_type_key:
+    condition_key:
+    sample_key:
+    window_key:
+    layer_key:
+
+  damond19:
+    cell_type_key:
+    condition_key:
+    sample_key:
+    window_key:
+    layer_key:
+  vannan25:
+    cell_type_key: final_CT
+    condition_key: disease_status
+    sample_key: sample
+    patient_key: patient
+    window_key: sliding_window_assignment
+    layer_key: log1p

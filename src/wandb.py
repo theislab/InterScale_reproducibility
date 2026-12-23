@@ -8,20 +8,60 @@ import matplotlib.pyplot as plt
 from statsmodels.nonparametric.smoothers_lowess import lowess
 
 import os
+from pathlib import Path
 
+import torch
 import yaml
 import scanpy as sc
 
-import interscale 
+import interscale
 from yacs.config import CfgNode as CN
 
 from interscale.config import load_config
+from interscale.config.sweep import apply_sweep_config
+from interscale.tl.utils import get_model_filename_prefix
+
+# One source of truth for where the sweeps live. `Wandb_evaluation` used to hardcode the pair
+# inline, which meant an analysis loading checkpoints back out of a sweep had to repeat it.
+WANDB_ENTITY = "francesca-drummer"
+WANDB_SWEEP_PROJECT = "InterScale_hyperparameter_sweep"
+
+
+def _mask_cfg(run, key, legacy_key=None):
+    """Read a dataset masking setting off a wandb run, whether or not the sweep varied it.
+
+    wandb stores two views of the config. A sweep parameter appears as a FLAT dotted key
+    (``dataset.mask_percentage``) carrying that trial's value. Everything else appears in the
+    NESTED dict logged by ``main_sweep.py``'s ``wandb.init(config=cfg)``, which runs after the
+    registry pair is resolved but before the trial is applied -- so a value that comes from a task
+    file rather than from the sweep (``node_reg_genemask``'s ``mask_strategy: gene``, say) is only
+    ever in the nested copy.
+
+    Checking the flat key alone reported every gene-masking run as ``mask_strategy: node``, and
+    left the rate ``None`` for any sweep that did not pin it. ``legacy_key`` covers sweeps
+    registered before ``pct_mask_nodes`` was split into strategy + percentage.
+
+    KNOWN GAP: an ARM sweep (``mask_granularity_legnini.yaml``) varies these through its ``arms:``
+    block, which is expanded inside the trial and never round-trips through wandb -- only the arm
+    NAME does, as ``run.config["arm"]``. Both views therefore show the arm-less base config for
+    every trial, so these two columns are the same for all of them and are NOT the trial's real
+    setting. Group an arm sweep by ``arm`` and read the rate off the yaml.
+    """
+    nested = run.config.get("dataset") or {}
+    for candidate in (key, legacy_key):
+        if candidate is None:
+            continue
+        if (flat := run.config.get(f"dataset.{candidate}")) is not None:
+            return flat
+        if (value := nested.get(candidate)) is not None:
+            return value
+    return None
 
 
 class Wandb_evaluation():
     
     def __init__(self, model, sweep_id, local_component: bool, global_component: bool, sweep_goal: str, classes: list,
-                 entity: str = "francesca-drummer", project: str = "InterScale_hyperparameter_sweep"):
+                 entity: str = WANDB_ENTITY, project: str = WANDB_SWEEP_PROJECT):
         """
         model: str
             Model name, e.i. InterScale, GCN, ...
@@ -65,7 +105,26 @@ class Wandb_evaluation():
                     "name": run.name,
                     "seed": run.config.get("optim.seed", None),
                     "state": run.state,  # finished, running, failed
-                    "pct_mask_nodes": run.config.get("dataset.pct_mask_nodes", None),
+                    # Kept under its original name: ~20 groupby/filter/plot sites in this file and
+                    # in other notebooks key on the "pct_mask_nodes" COLUMN, so renaming it would
+                    # break them. The interscale config key it reads was split into
+                    # dataset.mask_strategy + dataset.mask_percentage, hence the fallback -- new
+                    # sweeps carry the new key, sweeps registered before the split the old one.
+                    #
+                    # Read it together with mask_strategy: under "gene" this is a fraction of each
+                    # cell's GENES, not a fraction of the cells, so the two are not comparable at
+                    # equal values.
+                    # `mask_percentage` is the honest name: mask_strategy says what a masked
+                    # UNIT is, so this is a fraction of the cells under "node" and a fraction of
+                    # every cell's genes under "gene". The two are NOT comparable at equal values.
+                    "mask_percentage": _mask_cfg(run, "mask_percentage", "pct_mask_nodes"),
+                    "mask_strategy": _mask_cfg(run, "mask_strategy"),
+                    # Deprecated alias, same values. Kept only because ~20 groupby/filter/plot
+                    # sites in this file and in other notebooks key on this column name. Do not
+                    # read it as "percent of nodes" -- for a gene-masked run it is percent of
+                    # genes, which is exactly the misreading the name invites. Prefer
+                    # `mask_percentage`, and read it next to `mask_strategy`.
+                    "pct_mask_nodes": _mask_cfg(run, "mask_percentage", "pct_mask_nodes"),
                     "radius": run.config.get("dataset.spatial_neigbors_kwargs.radius", None),
                     "decoder_type": run.config.get("model.decoder.type", None),
                     "runtime_seconds": run.summary.get("_runtime", None),
@@ -455,6 +514,377 @@ class Wandb_evaluation():
         cfg = config_from_wandb_run(best_run, save_yaml_path=save_path)
         print(f"Config saved to {save_path}")
         return save_path
+
+
+# ----------------------------------------------------------------------------------------------
+# loading a sweep's checkpoints back out of wandb
+# ----------------------------------------------------------------------------------------------
+#
+# `WandbLogger(log_model=True)` in train/_training.py uploads each run's best checkpoint as the
+# artifact `model-<run_id>`, aliased `best`, whose single file is `model.ckpt`. That upload is the
+# only copy that survives the `model.save` directory being cleaned up or moved -- which is what
+# happened to legnini23_revision/seed_stability_{cell,gene}/ -- so an analysis that loads trained
+# models is more reproducible reading them from the sweep than from a path.
+
+# Flat keys a sweep may vary that must NOT be compared against the config an analysis builds:
+# model.save is wherever the training job wrote, which is deliberately not where we read from.
+_UNCHECKED_SWEEP_KEYS = {"model.save"}
+
+# The artifact's one file, and the name CombinedModel.load looks for first in a directory.
+_CKPT_FNAME, _PT_FNAME = "model.ckpt", "model.pt"
+
+
+def _ckpt_to_state_dict_pt(ckpt_dir) -> Path:
+    """Rewrite a downloaded Lightning ``model.ckpt`` as the ``model.pt`` ``model.save()`` writes.
+
+    Both formats keep the weights under ``SAVE_KEYS.MODEL_STATE_DICT_KEY`` ("state_dict"), so
+    this changes nothing about the model -- it only drops the trainer bookkeeping Lightning
+    stores alongside it. That matters because torch >= 2.6 defaults ``torch.load`` to
+    ``weights_only=True``: a file holding nothing but tensors still loads, while the Lightning
+    checkpoint raises
+
+        UnpicklingError: Unsupported global: GLOBAL numpy._core.multiarray.scalar
+
+    on the numpy scalars in that bookkeeping. ``CombinedModel.load`` does its own ``torch.load``
+    and cannot be told otherwise, so the conversion happens here instead -- once per run,
+    cached next to the download, which also fixes the artifacts downloaded by earlier notebooks.
+
+    ``weights_only=False`` unpickles arbitrary objects. It is used on exactly one file: a
+    checkpoint our own training runs uploaded to our own wandb project.
+    """
+    ckpt_dir = Path(ckpt_dir)
+    pt_path, ckpt_path = ckpt_dir / _PT_FNAME, ckpt_dir / _CKPT_FNAME
+
+    if pt_path.exists():
+        return pt_path
+    if not ckpt_path.exists():
+        raise FileNotFoundError(
+            f"artifact at {ckpt_dir} holds neither {_PT_FNAME} nor {_CKPT_FNAME}"
+        )
+
+    checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    # Written via a temporary name: a half-written model.pt would be cached and then fail every
+    # later run with a torch deserialisation error instead of re-converting.
+    tmp_path = pt_path.with_name(_PT_FNAME + ".partial")
+    torch.save({"state_dict": checkpoint["state_dict"]}, tmp_path)
+    tmp_path.replace(pt_path)
+    print(f"converted {ckpt_path.name} -> {pt_path}")
+    return pt_path
+
+
+def _cfg_lookup(cfg, dotted: str):
+    """``(value, found)`` for a dotted key in a yacs config, without raising on a missing node."""
+    node = cfg
+    for part in dotted.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return None, False
+        node = node[part]
+    return node, True
+
+
+def assert_cfg_matches_run(cfg, run, local_component: bool = True, global_component: bool = True):
+    """Raise unless ``cfg`` is the config this wandb run trained with.
+
+    Loading off disk, the checkpoint FILENAME carried the dataset, task and seed, so a config
+    that did not describe the checkpoint picked the wrong file or no file at all. Every artifact
+    is called ``model.ckpt``, so that check is gone: the run id is the only thing tying a
+    checkpoint to a seed, and a seed -> run_id mix-up would load silently.
+
+    Two things are compared:
+
+    * ``run.summary["checkpoint_prefix"]`` -- written by ``main_sweep.py`` *after*
+      ``apply_sweep_config``, so it is the trial's own
+      ``dataset.name``/task/level/seed/components/dual_decoder. Absent on sweeps that predate
+      that summary key, in which case it is skipped.
+    * every FLAT dotted key in ``run.config``, i.e. exactly the parameters the sweep varied.
+      This is what catches a pinned value that the analysis config failed to reapply --
+      ``dataset.mask_percentage`` 0.25 against the task file's 0.5, say, which changes no tensor
+      shape and so would otherwise load happily and mislabel the result.
+
+    The nested ``run.config`` blob is NOT usable for this: ``wandb.init(config=cfg)`` runs before
+    ``apply_sweep_config``, so it is the base config for every trial of the sweep.
+    """
+    expected_prefix = run.summary.get("checkpoint_prefix")
+    actual_prefix = get_model_filename_prefix(cfg, local_component, global_component)
+    if expected_prefix and expected_prefix != actual_prefix:
+        raise ValueError(
+            f"cfg does not describe run {run.id}: it builds checkpoint prefix\n"
+            f"  {actual_prefix}\nbut that run wrote\n  {expected_prefix}\n"
+            f"Check dataset/task and optim.seed."
+        )
+
+    mismatched = []
+    for key, trial_value in run.config.items():
+        if "." not in key or key in _UNCHECKED_SWEEP_KEYS:
+            continue
+        cfg_value, found = _cfg_lookup(cfg, key)
+        if found and cfg_value != trial_value:
+            mismatched.append(
+                f"  {key}: cfg has {cfg_value!r}, run {run.id} trained with {trial_value!r}"
+            )
+    if mismatched:
+        raise ValueError(
+            "cfg does not match the sweep parameters run "
+            f"{run.id} trained with:\n" + "\n".join(mismatched)
+        )
+
+
+def _resolve_sweep_run_ids(api, sweep_id, entity, project):
+    """``{seed: run_id}`` for a seed sweep's finished runs.
+
+    The seed is read off the FLAT ``run.config["optim.seed"]``. The nested copy is the base
+    config for every trial (seed 44 throughout, on these sweeps) because ``wandb.init`` runs
+    before ``apply_sweep_config``.
+    """
+    resolved = {}
+    for run in api.sweep(f"{entity}/{project}/{sweep_id}").runs:
+        if run.state != "finished":
+            continue
+        seed = run.config.get("optim.seed")
+        if seed is None:
+            raise ValueError(
+                f"run {run.id} of sweep {sweep_id} has no flat 'optim.seed'; it is not a "
+                f"seed sweep, so pass run_ids={{seed: run_id}} explicitly"
+            )
+        if int(seed) in resolved:
+            raise ValueError(
+                f"sweep {sweep_id} has two finished runs for seed {seed} "
+                f"({resolved[int(seed)]}, {run.id}); pass run_ids= to say which to use"
+            )
+        resolved[int(seed)] = run.id
+    return resolved
+
+
+# The top-level sections `wandb.init(config=cfg)` uploads. Checked rather than assumed: a run
+# that is missing one of them would otherwise rebuild a config silently short of a whole
+# section, and yacs only objects at the first attribute something reads -- somewhere far from
+# here.
+_CFG_SECTIONS = ("dataset", "model", "optim")
+
+
+def cfg_from_run(run, models_dir=None, model_type: str = "CombinedModel"):
+    """Rebuild the config a sweep trial trained with, from the wandb run alone.
+
+    The registry route -- :func:`src.decoder_stability.build_cfg` -- resolves ``(dataset, task)``
+    today and reapplies by hand whatever the sweep is known to have pinned. That is only correct
+    while the caller knows the full pin list: the stage-2 seed sweeps pin 21 keys, and a config
+    built from registry defaults plus ``optim.n_epochs`` describes a different model entirely
+    (``n_embed`` 16 against 64, two GCN layers against one), which is what
+    :func:`assert_cfg_matches_run` raises on. It is also only correct while the registry has not
+    moved since training.
+
+    Nothing has to be known here. wandb stores both halves of the config and between them they
+    are the whole of it:
+
+    * the NESTED dict, from ``main_sweep.py``'s ``wandb.init(config=cfg)`` -- the complete yacs
+      config as resolved from the registry at TRAINING time, before the trial was applied. So it
+      carries the base values (``optim.seed`` 44 for every run of the sweep, ``n_epochs`` 100)
+      and everything the sweep never touched (``mask_strategy``, ``max_seq_len``, ``split_key``,
+      ``dual_decoder``).
+    * the FLAT dotted keys -- exactly the parameters the sweep varied, at this trial's values.
+
+    Applying the second onto the first is what ``main_sweep.py`` itself did, through this same
+    :func:`~interscale.config.sweep.apply_sweep_config`, so the result is the trial's config by
+    construction rather than by reconstruction. Verified against the registry route on all five
+    seeds of both ``pyao75av`` and ``wvnsqocz``: identical in every key but ``model.save``.
+
+    Parameters
+    ----------
+    run
+        A ``wandb.apis.public.Run``, e.g. ``wandb.Api().run(f"{entity}/{project}/{run_id}")``.
+    models_dir
+        Written to ``cfg.model.save``, with the trailing separator ``train/_training.py``'s
+        string concatenation needs. Left alone when omitted, in which case the config keeps the
+        path the TRAINING job wrote to -- which for these sweeps no longer exists, so pass the
+        artifact cache when anything downstream is going to read it.
+    model_type
+        Only consulted by ``apply_sweep_config``, to drop component keys this model type lacks
+        exactly as the training run dropped them.
+
+    Notes
+    -----
+    An ARM sweep cannot be rebuilt this way. Its coupled values are expanded inside the trial and
+    never round-trip through wandb -- only ``run.config["arm"]`` does -- so the nested copy is the
+    arm-less base config and nothing here can tell. ``_mask_cfg`` documents the same gap.
+    """
+    raw = dict(run.config)
+    nested = {k: v for k, v in raw.items() if "." not in k}
+    flat = {k: v for k, v in raw.items() if "." in k}
+
+    missing = [section for section in _CFG_SECTIONS if section not in nested]
+    if missing:
+        raise ValueError(
+            f"run {run.id} did not upload a full config: no {missing} section(s), only "
+            f"{sorted(nested)}. It predates `wandb.init(config=cfg)` in main_sweep.py, so the "
+            f"config it trained with cannot be recovered from the run -- resolve it from the "
+            f"registry instead (src.decoder_stability.build_cfg)."
+        )
+
+    cfg = CN(nested)
+    if flat:
+        # sweep_params=list(flat) rather than None: identical here, but it makes the call say
+        # that these keys are the authoritative list, so one that the model type drops is
+        # reported instead of quietly skipped.
+        cfg, _ = apply_sweep_config(
+            cfg, "hyperparmeter", flat, model_type=model_type, sweep_params=list(flat)
+        )
+
+    cfg.defrost()
+    if models_dir is not None:
+        cfg.model.save = str(models_dir).rstrip(os.sep) + os.sep
+    cfg.freeze()
+    return cfg
+
+
+def sweep_cfg_builder(
+    sweep_id: str,
+    models_dir=None,
+    *,
+    run_ids=None,
+    entity: str = WANDB_ENTITY,
+    project: str = WANDB_SWEEP_PROJECT,
+    model_type: str = "CombinedModel",
+    api=None,
+):
+    """``seed -> cfg`` builder reading each trial's own config off the sweep.
+
+    The companion of :func:`sweep_checkpoint_loader`, and meant to be used with it: that one
+    supplies the ``load_model=`` hook of :func:`src.decoder_stability.run_seed_inference`, this
+    one the ``cfg_for`` argument. Together they mean a seed-stability notebook names a set of
+    trained models by ``SWEEP_ID`` and nothing else -- the weights, the metrics and the config
+    all come from the same five runs, so none of the three can be swapped for another sweep's
+    without the other two following.
+
+    Every run is fetched once, here, rather than per ``cfg_for(seed)`` call: ``run_seed_inference``
+    asks for each seed's config twice over, and the notebook asks again for ``cfg0``.
+
+    Parameters
+    ----------
+    sweep_id
+        The sweep whose runs hold the configs, e.g. ``"pyao75av"``.
+    models_dir
+        Passed to :func:`cfg_from_run` as ``cfg.model.save``; normally the artifact cache.
+    run_ids
+        ``{seed: run_id}``. Resolved from the sweep when omitted. Pass
+        ``dict(zip(sweep_df["seed"].astype(int), sweep_df["id"]))`` -- the same mapping
+        :func:`sweep_checkpoint_loader` is given -- to keep the two from resolving it twice and
+        to guarantee they agree.
+    """
+    api = api or wandb.Api(timeout=60)
+
+    if run_ids is None:
+        run_ids = _resolve_sweep_run_ids(api, sweep_id, entity, project)
+    else:
+        run_ids = {int(seed): run_id for seed, run_id in run_ids.items()}
+    if not run_ids:
+        raise ValueError(f"sweep {entity}/{project}/{sweep_id} has no finished runs")
+
+    cfgs = {
+        seed: cfg_from_run(api.run(f"{entity}/{project}/{run_id}"), models_dir, model_type)
+        for seed, run_id in run_ids.items()
+    }
+
+    def cfg_for(seed):
+        seed = int(seed)
+        if seed not in cfgs:
+            raise KeyError(
+                f"sweep {sweep_id} has no finished run for seed {seed}; it has {sorted(cfgs)}"
+            )
+        return cfgs[seed].clone()
+
+    # Exposed so a notebook can print the mapping, or diff two seeds' configs.
+    cfg_for.run_ids = dict(run_ids)
+    cfg_for.cfgs = cfgs
+    return cfg_for
+
+
+def sweep_checkpoint_loader(
+    sweep_id: str,
+    artifact_dir,
+    *,
+    run_ids=None,
+    entity: str = WANDB_ENTITY,
+    project: str = WANDB_SWEEP_PROJECT,
+    alias: str = "best",
+    verify: bool = True,
+    api=None,
+):
+    """``(adata, cfg, seed) -> CombinedModel`` loader reading a seed sweep's checkpoints from wandb.
+
+    Drop-in for the ``load_model=`` hook of
+    :func:`src.decoder_stability.run_seed_inference`, replacing a local ``models_dir``.
+
+    Parameters
+    ----------
+    sweep_id
+        The sweep whose runs hold the checkpoints, e.g. ``"ze40fzaz"``.
+    artifact_dir
+        Download cache, one subdirectory per run id -- the layout already under
+        ``<project>/wandb_artifacts/``. wandb skips a file whose digest already matches, so
+        re-running costs an API call per seed, not a download.
+    run_ids
+        ``{seed: run_id}``. Resolved from the sweep when omitted; pass
+        ``dict(zip(sweep_df["seed"].astype(int), sweep_df["id"]))`` to reuse a
+        :class:`Wandb_evaluation` dataframe instead of querying twice.
+    alias
+        Artifact alias. ``"best"`` is the checkpoint ``train()`` restored before
+        ``trainer.validate()``, i.e. the one whose metrics the sweep reports.
+    verify
+        Check each ``cfg`` against its run before loading; see :func:`assert_cfg_matches_run`.
+
+    Notes
+    -----
+    The seed is read off the FLAT ``run.config["optim.seed"]``. The nested copy is the base
+    config for every trial (seed 44 throughout, on these sweeps) because ``wandb.init`` runs
+    before ``apply_sweep_config``.
+    """
+    api = api or wandb.Api(timeout=60)
+    artifact_dir = Path(artifact_dir)
+
+    if run_ids is None:
+        run_ids = _resolve_sweep_run_ids(api, sweep_id, entity, project)
+    else:
+        run_ids = {int(seed): run_id for seed, run_id in run_ids.items()}
+
+    if not run_ids:
+        raise ValueError(f"sweep {entity}/{project}/{sweep_id} has no finished runs")
+    print(
+        f"sweep {sweep_id}: "
+        + ", ".join(f"seed {seed} -> {run_id}" for seed, run_id in sorted(run_ids.items()))
+    )
+
+    def load_from_sweep(adata, cfg, seed):
+        seed = int(seed)
+        if seed not in run_ids:
+            raise KeyError(
+                f"sweep {sweep_id} has no finished run for seed {seed}; it has {sorted(run_ids)}"
+            )
+        run_id = run_ids[seed]
+
+        if verify:
+            assert_cfg_matches_run(cfg, api.run(f"{entity}/{project}/{run_id}"))
+
+        artifact = api.artifact(f"{entity}/{project}/model-{run_id}:{alias}", type="model")
+        ckpt_dir = artifact.download(root=str(artifact_dir / run_id))
+        _ckpt_to_state_dict_pt(ckpt_dir)
+
+        # model_name="" makes load() look for <dir>/model.pt, which is the file the conversion
+        # above just wrote. load() is a classmethod: it builds the model itself. It raises on a
+        # state-dict mismatch rather than leaving the unmatched tensors randomly initialised, so
+        # a cfg that does not describe the checkpoint cannot pass silently.
+        return interscale.model.CombinedModel.load(
+            dir_path=ckpt_dir,
+            adata=adata,
+            cfg=cfg,
+            model_name="",
+            local_component=True,
+            global_component=True,
+        )
+
+    # Exposed so a notebook can print or assert on the mapping it is about to load.
+    load_from_sweep.run_ids = dict(run_ids)
+    return load_from_sweep
+
 
 def set_plot_configs(BASE_DIR_REPO):
     # Load config
@@ -895,6 +1325,382 @@ def plot_class_f1_robustness(wandb_evaluations, class_idx, pct_mask_nodes=None, 
     print(stats_df.to_string(index=False))
 
     return fig, ax, stats_df
+
+
+def plot_mse_per_celltype(csv_path,
+                          BASE_DIR_REPO,
+                          models=('InterScale', 'GITIII'),
+                          sort_by='InterScale',
+                          figsize=(10, 5),
+                          gitiii_color="#4D4D4D",
+                          annotate_n_cells=True,
+                          save_path=None):
+    """
+    Plot per-cell-type reconstruction MSE (mean +/- sd) for InterScale and GITIII
+    as a grouped barplot, in the same style as `plot_f1_across_seeds`.
+
+    Parameters:
+    -----------
+    csv_path : str
+        Path to the per-cell-type comparison csv. Expected columns:
+        'cell_type', '<model>_mse' and one sd column per model
+        ('InterScale_sd_across_5_runs', 'GITIII_sd_across_cells'),
+        optionally 'n_cells'.
+    BASE_DIR_REPO : str
+        Repository base dir, used to load `figures/config.yml`.
+    models : tuple of str, optional
+        Models to plot, in bar order (default: ('InterScale', 'GITIII')).
+    sort_by : str or None, optional
+        Model whose MSE defines the cell-type ordering (default: 'InterScale').
+        If None, the csv order is kept.
+    figsize : tuple, optional
+        Figure size (default: (10, 5)).
+    gitiii_color : str, optional
+        Colour for GITIII bars (default: dark grey "#4D4D4D"). InterScale takes
+        its colour from `palettes.Models` in config.yml.
+    annotate_n_cells : bool, optional
+        Annotate each cell type with its number of cells (if 'n_cells' present).
+    save_path : str, optional
+        Path name relative to `<BASE_DIR_REPO>/figures/` to save the plot as jpg.
+
+    Returns:
+    --------
+    fig, ax : matplotlib figure and axes
+    plot_data : pd.DataFrame
+        Long-form data used for plotting (cell_type, model, mse, sd, n_cells).
+    """
+    general_config, model_palette = set_plot_configs(BASE_DIR_REPO)
+
+    df = pd.read_csv(csv_path)
+
+    # Resolve the mse / sd column for each model (sd column names differ per model)
+    records = []
+    for model in models:
+        mse_col = f'{model}_mse'
+        if mse_col not in df.columns:
+            raise ValueError(f"No column '{mse_col}' found in {csv_path}")
+
+        sd_candidates = [
+            col for col in df.columns
+            if col.startswith(f'{model}_sd') or col == f'{model}_std'
+        ]
+        if not sd_candidates:
+            print(f"Warning: no sd column found for '{model}', plotting without error bars")
+            sd_col = None
+        else:
+            sd_col = sd_candidates[0]
+
+        sub = pd.DataFrame({
+            'cell_type': df['cell_type'],
+            'model': model,
+            'mse': df[mse_col],
+            'sd': df[sd_col] if sd_col is not None else np.nan,
+            'sd_source': sd_col if sd_col is not None else 'none',
+        })
+        if 'n_cells' in df.columns:
+            sub['n_cells'] = df['n_cells']
+        records.append(sub)
+
+    plot_data = pd.concat(records, ignore_index=True)
+
+    # Cell-type ordering
+    if sort_by is not None and f'{sort_by}_mse' in df.columns:
+        order = df.sort_values(f'{sort_by}_mse')['cell_type'].tolist()
+    else:
+        order = df['cell_type'].tolist()
+
+    # Colours: InterScale from config palette, GITIII dark grey
+    colors = {}
+    for model in models:
+        if model == 'GITIII':
+            colors[model] = gitiii_color
+        elif model in model_palette:
+            colors[model] = model_palette[model]
+        else:
+            print(f"Warning: Model '{model}' not found in config palette. Using grey.")
+            colors[model] = "#999999"
+
+    # Grouped barplot
+    fig, ax = plt.subplots(figsize=figsize)
+
+    x = np.arange(len(order))
+    n_models = len(models)
+    width = 0.8 / n_models
+
+    for i, model in enumerate(models):
+        sub = plot_data[plot_data['model'] == model].set_index('cell_type').loc[order]
+        offset = (i - (n_models - 1) / 2) * width
+        ax.bar(
+            x + offset,
+            sub['mse'].values,
+            width=width,
+            yerr=sub['sd'].values,
+            capsize=3,
+            label=model,
+            color=colors[model],
+            edgecolor='black',
+            linewidth=1.0,
+            alpha=0.8,
+            error_kw={'elinewidth': 1.0, 'ecolor': 'black'},
+        )
+
+    xticklabels = list(order)
+    if annotate_n_cells and 'n_cells' in plot_data.columns:
+        n_cells = plot_data.drop_duplicates('cell_type').set_index('cell_type')['n_cells']
+        xticklabels = [f'{ct}\n(n={int(n_cells[ct]):,})' for ct in order]
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(xticklabels, rotation=45, ha='right')
+    ax.set_xlabel(
+        'Cell type',
+        fontsize=general_config['legend_fontsize'],
+        fontweight=general_config['legend_fontweight'],
+    )
+    ax.set_ylabel(
+        'Reconstruction MSE',
+        fontsize=general_config['legend_fontsize'],
+        fontweight=general_config['legend_fontweight'],
+    )
+    ax.set_title(
+        'Reconstruction error per cell type',
+        fontsize=general_config['title_fontsize'],
+        fontweight=general_config['title_fontweight'],
+    )
+
+    ax.grid(axis='y', alpha=0.3, linestyle='--')
+    ax.set_axisbelow(True)
+    ax.spines[['top', 'right']].set_visible(False)
+
+    plt.tight_layout()
+
+    if save_path is not None:
+        plt.savefig(
+            os.path.join(BASE_DIR_REPO, 'figures/', f'{save_path}.jpg'),
+            dpi=300, bbox_inches='tight'
+        )
+
+    plt.show()
+
+    # Note: sd columns can have different meanings per model (see 'sd_source')
+    print(plot_data.groupby('model')['sd_source'].first().to_string())
+
+    return fig, ax, plot_data
+
+
+# Mapping from the model names used in the benchmark result csvs to the
+# palette keys in figures/config.yml, plus display labels for the x-axis.
+MODEL_ALIASES = {
+    'Interscale_Dual': 'DualInterScale',
+    'InterScale_Dual': 'DualInterScale',
+    'Interscale_Global_PCA': 'PCATransformer',
+    'InterScale_Global_PCA': 'PCATransformer',
+}
+
+MODEL_LABELS = {
+    'Interscale_Dual': 'InterScale (Dual)',
+    'InterScale_Dual': 'InterScale (Dual)',
+    'Interscale_Global_PCA': 'InterScale (PCA)',
+    'InterScale_Global_PCA': 'InterScale (PCA)',
+    'Steamboat': 'Steamboat',
+    'Amici': 'AMICI',
+    'AMICI': 'AMICI',
+    'GITIII': 'GITIII',
+}
+
+# Baselines are plotted in greys, InterScale variants take their config colour.
+BASELINE_COLORS = {
+    'GITIII': "#4D4D4D",
+    'Steamboat': "#4D4D4D",
+    'Amici': "#8C8C8C",
+    'AMICI': "#8C8C8C",
+}
+
+DATASET_LABELS = {
+    'meltonjimenez_25': 'Melton & Jimenez 2025',
+    'melton25': 'Melton & Jimenez 2025',
+    'legnini_23': 'Legnini 2023',
+    'legnini23': 'Legnini 2023',
+}
+
+
+
+def plot_cosine_sim_comparison(csv_path,
+                               dataset,
+                               BASE_DIR_REPO,
+                               models=None,
+                               figsize=None,
+                               annotate_seed=False,
+                               bar_width_in=0.38,
+                               bar_gap_in=0.04,
+                               height=4.5,
+                               save_path=None):
+    """
+    Plot the cosine similarity per model for one dataset, in the same style as
+    `plot_f1_across_seeds` / `plot_mse_per_celltype`.
+
+    For models run with several seeds (the InterScale variants) only the *best*
+    run is shown, i.e. the seed with the highest cosine similarity. Models run
+    once (Steamboat, AMICI) contribute their single value. Every bar therefore
+    corresponds to exactly one run and no error bars are drawn.
+
+    Parameters:
+    -----------
+    csv_path : str
+        Path to the combined benchmark csv. Expected columns: 'model',
+        'dataset', 'cosine_sim', optionally 'seed'.
+    dataset : str
+        Dataset to plot, as it appears in the 'dataset' column
+        (e.g. 'meltonjimenez_25' or 'legnini_23').
+    BASE_DIR_REPO : str
+        Repository base dir, used to load `figures/config.yml`.
+    models : list of str, optional
+        Models to plot, in bar order. Defaults to all models present for this
+        dataset, InterScale variants first and baselines after.
+    figsize : tuple, optional
+        Figure size. By default the width is derived from `bar_width_in`,
+        `bar_gap_in` and the number of models, so the bars keep the same
+        physical width no matter how many models are plotted.
+    annotate_seed : bool, optional
+        Append the seed of the selected run to the x tick label, for models
+        that were run with more than one seed (default: False -- the seeds are
+        in the returned dataframe and would make the tick labels long).
+    bar_width_in : float, optional
+        Physical width of a single bar in inches (default: 0.38).
+    bar_gap_in : float, optional
+        Physical gap between neighbouring bars in inches (default: 0.04, i.e.
+        the bars almost touch).
+    height : float, optional
+        Figure height in inches (default: 4.5). Ignored if `figsize` is given.
+    save_path : str, optional
+        Path name relative to `<BASE_DIR_REPO>/figures/` to save the plot as jpg.
+
+    Returns:
+    --------
+    fig, ax : matplotlib figure and axes
+    best_df : pd.DataFrame
+        The selected best run per model, with the number of runs it was picked
+        from ('n_runs') for reference.
+    """
+    general_config, model_palette = set_plot_configs(BASE_DIR_REPO)
+
+    df = pd.read_csv(csv_path)
+
+    for col in ('model', 'dataset', 'cosine_sim'):
+        if col not in df.columns:
+            raise ValueError(f"No column '{col}' found in {csv_path}")
+
+    df_ds = df[df['dataset'] == dataset].copy()
+    if df_ds.empty:
+        raise ValueError(
+            f"No rows for dataset='{dataset}' in {csv_path}. "
+            f"Available: {sorted(df['dataset'].unique())}"
+        )
+
+    # Keep only the best run per model (highest cosine similarity)
+    n_runs = df_ds.groupby('model')['cosine_sim'].size().rename('n_runs')
+    best_df = (
+        df_ds.loc[df_ds.groupby('model')['cosine_sim'].idxmax()]
+        .join(n_runs, on='model')
+        .reset_index(drop=True)
+    )
+
+    # Default order: InterScale variants first, then baselines
+    if models is None:
+        present = best_df['model'].tolist()
+        interscale = [m for m in present if m.lower().startswith('interscale')]
+        baselines = [m for m in present if m not in interscale]
+        models = sorted(interscale) + sorted(baselines)
+    else:
+        missing = [m for m in models if m not in set(best_df['model'])]
+        if missing:
+            print(f"Warning: no data for {missing} in dataset '{dataset}', skipping")
+            models = [m for m in models if m not in missing]
+
+    best_df = best_df.set_index('model').loc[models].reset_index()
+
+    # Colours: baselines grey, InterScale variants from the config palette
+    colors = []
+    for model in models:
+        if model in BASELINE_COLORS:
+            colors.append(BASELINE_COLORS[model])
+            continue
+        key = MODEL_ALIASES.get(model, model)
+        if key in model_palette:
+            colors.append(model_palette[key])
+        else:
+            print(f"Warning: Model '{model}' (palette key '{key}') not found in "
+                  f"config palette. Using grey.")
+            colors.append("#999999")
+
+    # Size the figure so that each bar is `bar_width_in` inches wide, rather
+    # than padding the x-axis (which would only add empty space around the
+    # bars). MARGIN_IN covers the y-axis label, ticks and a little breathing
+    # room on the right.
+    MARGIN_IN = 1.1
+    n = len(models)
+    if figsize is None:
+        fig_width = MARGIN_IN + n * (bar_width_in + bar_gap_in) + 2 * bar_gap_in
+        figsize = (fig_width, height)
+
+    fig, ax = plt.subplots(figsize=figsize)
+
+    # Narrow bars placed close together, so they almost touch. Work in inches
+    # and let the x-limits span the full bar block plus one gap on each side.
+    x = np.arange(n) * (bar_width_in + bar_gap_in)
+    ax.bar(
+        x,
+        best_df['cosine_sim'].values,
+        width=bar_width_in,
+        color=colors,
+        edgecolor='black',
+        linewidth=1.0,
+        alpha=0.8,
+    )
+    ax.set_xlim(
+        x[0] - bar_width_in / 2 - bar_gap_in,
+        x[-1] + bar_width_in / 2 + bar_gap_in,
+    )
+
+    xticklabels = []
+    for _, row in best_df.iterrows():
+        label = MODEL_LABELS.get(row['model'], row['model'].replace('_', ' '))
+        seed = row.get('seed', np.nan)
+        if annotate_seed and row['n_runs'] > 1 and pd.notna(seed):
+            label = f'{label}, seed {int(seed)}'
+        xticklabels.append(label)
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(xticklabels, rotation=90, ha='center', va='top')
+    ax.set_ylabel(
+        'Cosine similarity',
+        fontsize=general_config['legend_fontsize'],
+        fontweight=general_config['legend_fontweight'],
+    )
+    ax.set_title(
+        DATASET_LABELS.get(dataset, dataset),
+        fontsize=general_config['title_fontsize'],
+        fontweight=general_config['title_fontweight'],
+    )
+
+    ax.set_ylim(0, 1)
+    ax.grid(axis='y', alpha=0.3, linestyle='--')
+    ax.set_axisbelow(True)
+    ax.spines[['top', 'right']].set_visible(False)
+
+    plt.tight_layout()
+
+    if save_path is not None:
+        plt.savefig(
+            os.path.join(BASE_DIR_REPO, 'figures/', f'{save_path}.jpg'),
+            dpi=300, bbox_inches='tight'
+        )
+
+    plt.show()
+
+    cols = [c for c in ('model', 'cosine_sim', 'seed', 'n_runs', 'epochs') if c in best_df.columns]
+    print(best_df[cols].to_string(index=False))
+
+    return fig, ax, best_df
 
 
 def plot_overall_metric_comparison(wandb_evaluations, metric, radius=None, pct_mask_nodes=None,

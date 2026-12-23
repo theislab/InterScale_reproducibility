@@ -1,0 +1,20 @@
+# Cluster paths that the dataset registry does not list. Read with `cfg.path("<name>")`.
+#
+# NOT here: h5ad paths and the results root. Those come from the sibling registry
+# (interscale/config_files/registry.yaml) through `cfg.dataset_path()`, because a checkpoint can
+# only be loaded against the file it was trained on. Nor the wandb artifact cache, which lives in
+# config_files/sweeps.yml beside the sweep ids it caches.
+
+paths:
+    # igraph and leidenalg, pip-installed with --target beside the container image. The InterScale
+    # image carries neither, and `run_interscale.sh` runs `apptainer exec --cleanenv`, so a host
+    # PYTHONPATH never reaches the container: a script that calls `sc.tl.leiden` has to put this
+    # directory on `sys.path` itself. Both are abi3 wheels (cp38/cp39-abi3), so they import on the
+    # image's python 3.12. Delete this key once the two packages are built into the image.
+    extra_pylibs: /ictstr01/groups/ml01/workspace/francesca.drummer/tools/apptainer_containers/interscale/extra_pylibs
+    # gabitto24 (SEA-AD MTG MERFISH, Gabitto et al. 2024): the 64 per-section SpatialData zarr
+    # stores from lamin scverse/spatialdata-db, collection QZasqferJSQOWbel001M, plus manifest.csv.
+    gabitto24_zarr: /lustre/groups/ml01/projects/2023_ad_jaekel/gabitto25/MERFISH
+    # The merged h5ad that notebooks/exploration/gabitto24/0_data_preparation.qmd writes. Read it
+    # from here until gabitto24 has a registry entry, then through cfg.dataset_path("gabitto24").
+    gabitto24_h5ad: /lustre/groups/ml01/projects/2024_spatial_long_range_GT_francesca.drummer/data/gabitto24.h5ad

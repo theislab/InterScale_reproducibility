@@ -1,0 +1,199 @@
+---
+title: "gabitto24 -- graph classification setup"
+subtitle: "1500 µm sliding windows, donor-level split, ADNC labels"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    embed-resources: true
+    fig-format: png
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+jupyter: interscale
+---
+
+This notebook turns the merged h5ad from `0_data_preparation.qmd` into the training file for
+`gabitto24/graph_clas`. Each graph is one sliding window and its label is the donor's overall AD
+neuropathological change (ADNC: Not AD, Low, Intermediate, High). The notebook:
+
+1. drops the 40 Blank control probes, which carry no biology, and keeps the 140 genes;
+2. tiles every section into 1500 µm windows, merges small edge windows into their neighbours and
+   drops windows that still hold fewer than 50 cells;
+3. picks the neighbourhood radius for the local graph;
+4. splits the donors into train, val and test, stratified by ADNC, so that no donor appears in
+   two splits;
+5. writes the h5ad that `interscale/config_files/datasets/gabitto24.yaml` points at.
+
+```{python}
+#| label: setup
+import sys
+from pathlib import Path
+
+import anndata as ad
+import numpy as np
+import pandas as pd
+import squidpy as sq
+from interscale.pp import sliding_window
+
+HERE = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd().resolve()
+REPO = HERE.parents[2]  # notebooks/exploration/gabitto24/ -> repo root
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))  # the ROOT, never REPO/"src": src/wandb.py shadows real wandb
+
+from src import load
+
+cfg = load(start=HERE)
+H5AD_IN = cfg.path("gabitto24_h5ad")
+H5AD_PP = cfg.dataset_path("gabitto24", must_exist=False)
+
+# obs columns
+SECTION_KEY = "section"
+DONOR_KEY = "Donor_ID"
+ADNC_SOURCE_KEY = "Overall_AD_neuropathological_Change"
+LABEL_KEY = "adnc"  # written here: ADNC as an ordered categorical
+WINDOW_KEY = "sliding_window_assignment"
+SPLIT_KEY = "split"
+
+# Analysis parameters
+WINDOW_SIZE_UM = 1500
+ADNC_ORDER = ["Not AD", "Low", "Intermediate", "High"]
+RADII_UM = [20, 30, 40, 50, 60, 80]
+MIN_MEDIAN_NEIGHBOURS = 10  # the radius is the smallest one reaching this median within windows
+MIN_WINDOW_CELLS = 50  # windows below this after merging are dropped
+SPLIT_SEED = 0
+VAL_FRAC = TEST_FRAC = 0.15
+```
+
+## 1. Genes and labels
+
+```{python}
+#| label: load
+adata = ad.read_h5ad(H5AD_IN)
+adata = adata[:, ~adata.var["is_control"].to_numpy()].copy()
+del adata.layers["allen_counts"]
+
+adata.obs[LABEL_KEY] = pd.Categorical(adata.obs[ADNC_SOURCE_KEY].astype(str), categories=ADNC_ORDER, ordered=True)
+assert adata.obs[LABEL_KEY].notna().all()
+assert (adata.obs.groupby(DONOR_KEY, observed=True)[LABEL_KEY].nunique() == 1).all(), "a donor with two labels"
+print(f"{adata.n_obs:,} cells x {adata.n_vars} genes")
+adata.obs.groupby(LABEL_KEY, observed=True).agg(
+    n_donors=(DONOR_KEY, "nunique"), n_sections=(SECTION_KEY, "nunique"), n_cells=(SECTION_KEY, "size")
+)
+```
+
+## 2. Sliding windows
+
+Windows are squares of 1500 µm laid over each section's bounding box, built with
+`interscale.pp.sliding_window` exactly as for vannan25. `partial_window="merge"` folds windows
+with fewer than half the section's median cell count into the nearest full window, so edge
+fragments do not become separate graphs. Merging makes some windows larger than 1500 µm and
+raises the largest window, which sets `max_seq_len`. Windows that still hold fewer than
+`MIN_WINDOW_CELLS` cells after merging are dropped, because a handful of cells is not a
+meaningful tissue context.
+
+```{python}
+#| label: windows
+sliding_window(
+    adata,
+    library_key=SECTION_KEY,
+    window_size=WINDOW_SIZE_UM,
+    split_line=None,
+    partial_window="merge",
+    sliding_window_key=WINDOW_KEY,
+)
+adata.obs = adata.obs.drop(columns=["X", "Y"])  # coordinate copies sliding_window adds to obs
+adata.obs[WINDOW_KEY] = adata.obs[WINDOW_KEY].astype(str).astype("category")
+assert adata.obs[WINDOW_KEY].notna().all()
+assert (adata.obs.groupby(WINDOW_KEY, observed=True)[SECTION_KEY].nunique() == 1).all(), "a window spans sections"
+
+window_sizes = adata.obs.groupby(WINDOW_KEY, observed=True).size()
+small = window_sizes.index[window_sizes < MIN_WINDOW_CELLS]
+n_dropped = int(window_sizes[small].sum())
+print(f"dropping {len(small)} windows below {MIN_WINDOW_CELLS} cells: {n_dropped:,} cells "
+      f"({n_dropped / adata.n_obs:.2%})")
+adata = adata[~adata.obs[WINDOW_KEY].isin(small)].copy()
+adata.obs[WINDOW_KEY] = adata.obs[WINDOW_KEY].cat.remove_unused_categories()
+window_sizes = adata.obs.groupby(WINDOW_KEY, observed=True).size()
+print(f"{len(window_sizes)} windows; cells per window: min {window_sizes.min()}, median {window_sizes.median():.0f}, "
+      f"max {window_sizes.max()}")
+print(f"-> model.global_component.parameters.max_seq_len = {window_sizes.max()}")
+window_sizes.describe(percentiles=[0.05, 0.25, 0.5, 0.75, 0.95]).round(0).to_frame("cells per window")
+```
+
+## 3. Neighbourhood radius
+
+The local GCN connects cells closer than a fixed radius. The table gives the neighbours per cell
+for each candidate radius, computed within windows as the model will see them. The chosen radius
+is the smallest one whose median reaches `MIN_MEDIAN_NEIGHBOURS`.
+
+```{python}
+#| label: radius
+rows = []
+for radius in RADII_UM:
+    sq.gr.spatial_neighbors(adata, coord_type="generic", radius=radius, library_key=WINDOW_KEY)
+    n = np.diff(adata.obsp["spatial_connectivities"].indptr)
+    rows.append({"radius_um": radius, "mean": n.mean(), "median": np.median(n), "isolated_frac": (n == 0).mean()})
+del adata.obsp["spatial_connectivities"], adata.obsp["spatial_distances"], adata.uns["spatial_neighbors"]
+radius_table = pd.DataFrame(rows).set_index("radius_um")
+print(radius_table.round(3).to_string())
+RADIUS_UM = int(radius_table.index[radius_table["median"] >= MIN_MEDIAN_NEIGHBOURS][0])
+print(f"-> dataset.spatial_neigbors_kwargs.radius = {RADIUS_UM}")
+```
+
+## 4. Donor-level split
+
+Donors are split within each ADNC level: 15% to val and 15% to test, at least one donor each,
+and the rest to train. With 4 to 9 donors per level, val and test each get exactly one donor per
+level, so every per-class val or test score rests on one donor.
+
+```{python}
+#| label: split
+donor_label = adata.obs.groupby(DONOR_KEY, observed=True)[LABEL_KEY].first()
+rng = np.random.default_rng(SPLIT_SEED)
+split_map = {}
+for _, donors in donor_label.groupby(donor_label, observed=True):
+    donors = rng.permutation(donors.index.to_numpy())
+    n_val = max(1, round(VAL_FRAC * len(donors)))
+    n_test = max(1, round(TEST_FRAC * len(donors)))
+    split_map |= {d: "val" for d in donors[:n_val]}
+    split_map |= {d: "test" for d in donors[n_val : n_val + n_test]}
+    split_map |= {d: "train" for d in donors[n_val + n_test :]}
+
+adata.obs[SPLIT_KEY] = pd.Categorical(adata.obs[DONOR_KEY].map(split_map), categories=["train", "val", "test"])
+assert adata.obs[SPLIT_KEY].notna().all()
+assert (adata.obs.groupby(DONOR_KEY, observed=True)[SPLIT_KEY].nunique() == 1).all(), "a donor in two splits"
+assert (adata.obs.groupby(WINDOW_KEY, observed=True)[SPLIT_KEY].nunique() == 1).all(), "a window in two splits"
+
+summary = adata.obs.groupby([SPLIT_KEY, LABEL_KEY], observed=True).agg(
+    n_donors=(DONOR_KEY, "nunique"),
+    n_sections=(SECTION_KEY, "nunique"),
+    n_windows=(WINDOW_KEY, "nunique"),
+    n_cells=(SECTION_KEY, "size"),
+)
+summary
+```
+
+```{python}
+#| label: split-donors
+adata.obs.groupby(SPLIT_KEY, observed=True)[DONOR_KEY].unique().apply(sorted).to_frame()
+```
+
+## 5. Write the training file
+
+```{python}
+#| label: write
+adata.uns["graph_clas_setup"] = {
+    "window_size_um": WINDOW_SIZE_UM,
+    "partial_window": "merge",
+    "radius_um": RADIUS_UM,
+    "split_seed": SPLIT_SEED,
+    "val_frac": VAL_FRAC,
+    "test_frac": TEST_FRAC,
+}
+adata.write_h5ad(H5AD_PP)
+print(f"wrote {H5AD_PP}")
+adata
+```

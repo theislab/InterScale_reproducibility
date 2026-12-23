@@ -1,0 +1,651 @@
+---
+title: "Local and global gene loadings"
+subtitle: "Legnini et al. 2023, SHH condition"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    embed-resources: true
+    fig-format: png
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+jupyter: interscale
+---
+
+## Dependencies
+
+- the trained model `config_files/models.yml` names for `legnini23` (one sweep id, one seed)
+
+## Output
+
+- importance ratio elbow, local and global, at a 40% cumulative cutoff (Fig. 3E)
+- gene x dimension loading heatmap, local and global, over the dimensions that cutoff keeps
+- pathway enrichment of the genes one decoder selects and the other does not, read against the
+  measured panel, with an sd-matched null and a direct local-vs-global contrast
+- Moran's I scale analysis over the latent dimensions those loadings belong to
+
+# Local and global gene loadings
+
+## Imports
+
+```{python}
+#| label: setup
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+import matplotlib.pyplot as plt
+
+HERE = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd().resolve()
+# Walk up to the repo root instead of writing it out, so the notebook runs from its own
+# folder or from the repo root.
+REPO = next(p for p in (HERE, *HERE.parents) if (p / "src" / "configs" / "repro_config.py").is_file())
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))  # the ROOT, never REPO/"src" -- src/wandb.py shadows real wandb
+
+import gseapy as gp
+
+import interscale as isc
+from interscale.evaluation import calculate_dim_importance, gene_loadings, get_genes_dim
+
+from src import load, load_sweep_models
+from src.decoder_stability import (
+    dim_embedding_adata,
+    dim_names,
+    local_global_split,
+    parse_dim_names,
+    plot_dim_top_genes_spatial,
+    plot_dims_spatial,
+    plot_moran_auc_selected,
+)
+from src.figure_style import INK_2  # the repo's neutral grey for figure furniture
+from src.gene_programs import contrast_terms, permutation_null, plot_term_bars, selection_universe, top_terms
+```
+
+## Config
+
+```{python}
+#| label: config
+FIG_ID = "F4_melton_analysis"
+DATA = "melton25"
+TASK = "node_reg"  # cell-masking arm
+
+cfg = load(start=REPO)
+st = cfg.style             # applies figures/config.yml's rcParams: dpi, font, sizes, colors
+out = cfg.fig_dir(FIG_ID)  # figures/F4_melton_analysis/
+data_cols = cfg.data(DATA)
+model_info = cfg.model(DATA)  # config_files/models.yml: the one checkpoint F3 is drawn from
+SEED = int(model_info["seed"])
+
+# Analysis parameters. They define the analysis, so they live here and not in a config file.
+# The selection the exploration notebook's stability section runs at this cutoff
+# (notebooks/exploration/legnini_23/4_a_decoder_stability.ipynb, the `DIMS = None` call).
+CUMULATIVE_CUTOFF = 0.2  # keep the dimensions carrying the first 40% of the importance ratio
+N_TOP = 5                # genes kept per dimension
+RANK_BY = "loading_x_sd"
+MIN_FRAC = 0.2           # fraction of cells with expr > 0 a gene must reach to be ranked
+# A gene must be SPECIFICITY_MIN times stronger on its best dimension than on its second best,
+# which is what keeps a gene that loads on everything out of every dimension's set.
+ENFORCE_SPECIFICITY = True
+SPECIFICITY_MIN = 1.5
+CONDITION = "T1D"
+
+N_TOP_DIMS = 5           # top local / top global dimensions highlighted in the Moran plots
+
+COMPONENTS = ("local", "global")
+STEM = f"seed{SEED}_cum{int(CUMULATIVE_CUTOFF * 100)}"  # seed first, then the cutoff
+LEGEND_KW = {"loc": "center left", "bbox_to_anchor": (1.0, 0.5)}
+LOCAL_GLOBAL = st.palette("interscale")  # {'local': ..., 'global': ...}
+
+
+def save_panel(ax, stem):
+    """Write one axes of a shared figure as its own PNG, cropped to that axes.
+
+    The elbows are read side by side but go into the manuscript one panel at a time, so the
+    file and the panel on screen are the same drawing rather than two separate calls that can
+    drift apart.
+    """
+    fig = ax.figure
+    fig.canvas.draw()  # the crop is measured off drawn artists, so lay the figure out first
+    bbox = ax.get_tightbbox().transformed(fig.dpi_scale_trans.inverted())
+    fig.savefig(out / f"{stem}.png", bbox_inches=bbox.expanded(1.05, 1.05))
+
+
+def style_elbow(ax, which):
+    """Put `dim_importance_elbow` onto figures/config.yml.
+
+    It predates the `colors=` palette the Moran plots take, so it draws the curve in
+    matplotlib's default blue, the cutoff rule in red and its legend at its own size. Here the
+    curve takes its decoder's colour from `palettes.interscale`.
+
+    Those are the colours the Moran panels use, but for a different partition: there a curve is
+    orange or teal by its measured local index, whichever decoder the dimension came from.
+    """
+    curve, *rules = ax.lines
+    curve.set(color=LOCAL_GLOBAL[which], markerfacecolor=LOCAL_GLOBAL[which], markeredgecolor="none")
+    for rule in rules:  # the cumulative-cutoff rule: furniture, not a second series
+        rule.set(color=INK_2, linestyle="--", linewidth=1)
+    if ax.get_legend() is not None:
+        ax.legend(**st.legend_kw)
+
+
+def heatmap_size(df):
+    """Figure size for a gene x dim heatmap, so its cells keep their shape as the selection grows."""
+    n_genes, n_dims = df.shape
+    return (0.35 * n_dims + 2.5, 0.25 * n_genes + 1.2)
+```
+
+## Load the model and the data
+
+```{python}
+#| label: load
+sweep = load_sweep_models(DATA, TASK, model_info["wandb_id"], seeds=[SEED])
+adata = sweep.read_adata()
+adata, model = sweep.run_inference(adata, SEED, prefix=f"{SEED}")
+print(sweep)  # the h5ad and the run id these panels are drawn from
+```
+
+## Gene loadings
+
+Standardized loadings `S_gk = W_gk * std(z_k) / std(x_g)`, one matrix per decoder, written to
+`adata.varm[f"{SEED}_{which}_std_gene_loadings"]`.
+
+```{python}
+from interscale.tl import radii_from_knn
+radii_from_knn(adata, library_key = data_cols["sample_key"])
+```
+
+```{python}
+#| label: gene-loadings
+gene_loadings(
+    adata,
+    model,
+    layer_key=data_cols["layer_key"],
+    # The LOCAL embedding standardizes the local loadings. Passing the global one rescales
+    # every local dimension by the wrong constant and changes which genes get selected.
+    local_latent_key=f"{SEED}_local_emb",
+    global_latent_key=f"{SEED}_global_emb",
+    local_varm_key=f"{SEED}_local_std_gene_loadings",
+    global_varm_key=f"{SEED}_global_std_gene_loadings",
+)
+```
+
+### Cumulative cut-off
+
+Dimension importance is the row sum of `S' S * Corr(Z)`, normalised to sum to 1. The cutoff
+keeps the dimensions that carry the first `CUMULATIVE_CUTOFF` of it; everything below is read
+off the remainder of the elbow. The two panels are saved separately, one per decoder.
+
+```{python}
+#| label: dim-importance
+importance = {
+    which: calculate_dim_importance(
+        adata,
+        which=which,
+        prefix=SEED,
+        mode="full",
+        use_ratio=True,
+        cumulative_cutoff=CUMULATIVE_CUTOFF,
+        spacing=2,
+    )
+    for which in COMPONENTS
+}
+dims_kept = {which: [int(d) for d in importance[which]["dims_left"]] for which in COMPONENTS}
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+for ax, which in zip(axes, COMPONENTS):
+    isc.pl.dim_importance_elbow(importance[which], fontsize=st.label_fontsize, ax=ax)
+    style_elbow(ax, which)
+    # dim_importance_elbow sizes its own title; put it back on the config's title style.
+    ax.set_title(f"{which} decoder, {len(dims_kept[which])} dims kept", **st.title_kw)
+fig.tight_layout()
+
+for ax, which in zip(axes, COMPONENTS):
+    save_panel(ax, f"dim_importance_{which}_{STEM}")
+plt.show()
+```
+
+### Gene loadings heatmap
+
+The genes of the dimensions the cutoff kept: the top `N_TOP` per dimension by
+`|loading| * sd(expression)`, their union per decoder, signed scores. A gene is ranked only
+where it is expressed in at least `MIN_FRAC` of cells and is `SPECIFICITY_MIN` times stronger
+on its best dimension than on its second best, so the union is smaller than `N_TOP` x dims.
+
+```{python}
+#| label: gene-loadings-heatmap
+loadings = {}
+dfs = {}
+for which in COMPONENTS:
+    # One kwargs dict for both calls: the first returns the selection the panel is sized from,
+    # the second draws it. Splitting them into two literal argument lists is how the drawn
+    # panel ends up showing a different selection than the frame kept.
+    kw = dict(
+        which=which,
+        prefix=SEED,
+        dims=None,  # read the selection calculate_dim_importance stored at the cutoff
+        n_top=N_TOP,
+        X_layer=data_cols["layer_key"],
+        min_frac=MIN_FRAC,
+        rank_by=RANK_BY,
+        enforce_specificity=ENFORCE_SPECIFICITY,
+        specificity_min=SPECIFICITY_MIN,
+    )
+    df = get_genes_dim(adata, **kw, plot=False)
+    df, ax = get_genes_dim(
+        adata,
+        **kw,
+        cmap=st.palette("divergent_loadings"),
+        title=f"{which} loadings, top {N_TOP}/dim",
+        figsize=(4, 8),
+        plot=True,
+        show=False,
+    )
+    loadings[which] = df
+    dfs.update({which: df})
+    ax.figure.savefig(out / f"gene_loadings_{which}_{STEM}.png", bbox_inches="tight")
+    print(f"{which}: {df.shape[0]} genes over dims {list(df.columns)}")
+plt.show()
+```
+
+## Pathway enrichment
+
+Pathway enrichment of the genes each decoder selects and the other does not. The shared genes
+are left out on purpose: they say nothing about which scale a program belongs to, and they are
+the majority of both sets.
+
+```{python}
+#| label: pathway-enrichment-settings
+GENE_SET_LIBRARY = "GO_Biological_Process_2025"
+ORGANISM = "human"
+N_TOP_TERMS = 6          # terms kept per decoder, by adjusted p-value
+MIN_TERM_GENES = 3       # panel genes a term must keep before it is testable at all
+N_PERMUTATIONS = 1000    # sd-weighted draws behind the permutation null
+PERM_SEED = 0
+FDR_CUTOFF = 0.05        # on the permutation FDR and on the contrast FDR
+PANEL_TERMS = "enrichment" # permutation, enrichment, contrast
+GENE_RATIO_CLIP = None
+```
+
+```{python}
+#| label: gene-sets-split
+split = local_global_split(loadings["local"], loadings["global"])
+for name, genes in split.items():
+    print(f"{name}: {len(genes)} genes")
+```
+
+### The genes the selection could have picked
+
+A targeted panel is not a genome, so the background is the panel: the genes that pass
+`MIN_FRAC`, which is the filter `get_genes_dim` applies before it ranks anything. Those are the
+genes the selection above could have returned, and a term can only be enriched among them.
+`require=` checks that both selected lists sit inside that set -- a gene outside it would mean
+the background reconstructed here is not the one the selection drew from.
+
+```{python}
+#| label: universe
+universe = selection_universe(
+    adata,
+    layer_key=data_cols["layer_key"],
+    min_frac=MIN_FRAC,
+    require=split["unique_local"] + split["unique_global"],
+)
+print(f"{len(universe)} of {adata.n_vars} panel genes pass min_frac={MIN_FRAC}")
+```
+
+Each term is then cut down to its panel genes, and a term the panel covers fewer than
+`MIN_TERM_GENES` times is dropped instead of tested. One measured gene out of a 200-gene term
+says nothing about that term, whatever adjusted p-value a genome-wide test puts on it.
+
+`covered` is the check that the panel and the library spell genes the same way: a symbol the
+library does not use drops out here, where it is visible, rather than silently costing its
+terms their genes.
+
+```{python}
+#| label: library
+library_full = gp.get_library(GENE_SET_LIBRARY, organism=ORGANISM)
+panel = set(universe.index)
+library = {term: sorted(panel.intersection(genes)) for term, genes in library_full.items()}
+library = {term: genes for term, genes in library.items() if len(genes) >= MIN_TERM_GENES}
+
+covered = len({g for genes in library.values() for g in genes})
+print(f"{len(library)} of {len(library_full)} terms keep >= {MIN_TERM_GENES} panel genes")
+print(f"{covered} of {len(panel)} eligible genes appear in at least one of them")
+```
+
+### Enrichment against the panel
+
+`gp.enrich` runs the same hypergeometric test as `gp.enrichr`, but locally and against the
+background given here rather than against the genome. `Overlap` and the `gene_ratio` built from
+it are therefore the share of the term's **panel** genes the list covers, not the share of the
+term.
+
+```{python}
+#| label: enrichment
+enrichment = {
+    which: gp.enrich(
+        gene_list=split[f"unique_{which}"],
+        gene_sets=library,
+        background=list(universe.index),
+        outdir=None,  # no scratch directory: the frame is all this notebook keeps
+    ).results
+    for which in COMPONENTS
+}
+terms = top_terms(enrichment, n_top=N_TOP_TERMS)
+terms
+```
+
+### The sd-matched null
+
+The ranking weights loadings by `sd(expression)`, so it favours high-variance genes, and on a
+cell-typing panel those are largely cell-type markers. The background above does not account
+for that. This null does: it draws gene sets of the same size from the same universe with
+probability proportional to `sd`, and asks how often such a draw hits the term as hard as the
+real list does. `p_perm` is that share, with the usual `+1`, so the smallest value reachable is
+`1 / (N_PERMUTATIONS + 1)`.
+
+The null matches the size of the selection and its sd weighting. It does not reproduce the
+specificity filter or the set difference between the decoders, so it is a check on the gene
+list, not a simulation of the whole selection.
+
+`padj_perm` corrects over the terms of one decoder, the `N_TOP_TERMS` the enrichment kept for
+it. The contrast below corrects over both decoders' terms together, because it tests each term
+once rather than once per decoder.
+
+```{python}
+#| label: permutation-null
+perm = pd.concat(
+    [
+        permutation_null(
+            split[f"unique_{which}"],
+            universe=universe.index,
+            term_genes={t: library[t] for t in terms.loc[terms["group"] == which, "term"]},
+            weights=universe["sd"],  # the weight the ranking itself used
+            n_permutations=N_PERMUTATIONS,
+            seed=PERM_SEED,
+        ).assign(group=which)
+        for which in COMPONENTS
+    ],
+    ignore_index=True,
+)
+terms = terms.merge(perm, on=["group", "term"], how="left", validate="one_to_one")
+terms[["group", "term", "observed", "null_mean", "p_perm", "padj_perm"]]
+```
+
+### Local against global, directly
+
+The claim the panel makes is that a program belongs to one scale, not that it is enriched
+somewhere. This tests that: the background is the union of the two lists, and each term's local
+hits are tested against its global hits. The panel bias cancels, because both lists come from
+the same panel under the same selection procedure.
+
+Both checks run on the terms the enrichment already picked, so they confirm or drop those
+terms; neither of them finds new ones.
+
+```{python}
+#| label: local-vs-global
+contrast = contrast_terms(
+    split["unique_local"],
+    split["unique_global"],
+    term_genes={t: library[t] for t in dict.fromkeys(terms["term"])},
+    left="local",
+    right="global",
+)
+terms = terms.merge(contrast, on="term", how="left")
+terms.sort_values(["group", "padj"])
+```
+
+### The panel
+
+`PANEL_TERMS` says which terms are drawn. Bar length is the adjusted p-value of the
+hypergeometric test on a -log10 scale, local to the left of the centre line and global to the
+right. Bar colour is the gene ratio, the share of the term's panel genes the list covers,
+because a long bar over a three-gene term is a different claim than a long bar over twenty.
+
+```{python}
+#| label: panel-terms
+if PANEL_TERMS == "enrichment":
+    keep = pd.Series(True, index=terms.index)
+elif PANEL_TERMS == "permutation":
+    keep = terms["padj_perm"] < FDR_CUTOFF
+elif PANEL_TERMS == "contrast":
+    keep = (terms["padj_contrast"] < FDR_CUTOFF) & (terms["side"] == terms["group"])
+else:
+    raise ValueError(f"PANEL_TERMS must be 'enrichment', 'permutation' or 'contrast', got {PANEL_TERMS!r}")
+
+panel_terms = terms[keep]
+print(f"PANEL_TERMS={PANEL_TERMS!r}, FDR {FDR_CUTOFF}: {len(panel_terms)} of {len(terms)} terms drawn")
+for which in COMPONENTS:
+    print(f"  {which}: {int((panel_terms['group'] == which).sum())} of {int((terms['group'] == which).sum())}")
+```
+
+```{python}
+#| label: gene-programs
+if panel_terms.empty:
+    raise ValueError(
+        f"no term survives PANEL_TERMS={PANEL_TERMS!r} at FDR {FDR_CUTOFF}, so there is no panel to draw. "
+        "Set PANEL_TERMS='enrichment' to see the terms the hypergeometric test ranks first, and report "
+        "that the two checks dropped them."
+    )
+
+fig = plot_term_bars(
+    panel_terms,
+    left="local",
+    right="global",
+    style=st,
+    clip_gene_ratio=GENE_RATIO_CLIP,
+    cbar_label="panel gene ratio",
+)
+fig.savefig(out / f"gene_programs_{STEM}.png", bbox_inches="tight")
+# terms.to_csv(out / f"gene_programs_{STEM}.csv", index=False)
+# cfg.write_provenance(
+#     FIG_ID, datasets=[DATA], filename="provenance_gene_programs.json",
+#     params={"seed": SEED, "library": GENE_SET_LIBRARY, "universe": len(universe),
+#             "min_frac": MIN_FRAC, "min_term_genes": MIN_TERM_GENES,
+#             "n_permutations": N_PERMUTATIONS, "perm_seed": PERM_SEED,
+#             "fdr_cutoff": FDR_CUTOFF, "panel_terms": PANEL_TERMS},
+# )
+plt.show()
+```
+
+## Moran's I scale analysis
+
+Moran's I against neighbourhood size for every latent dimension of both decoders, on the same
+`KS` grid as the gene-level analysis in `gex_morans_scale.qmd`. The features are the
+dimensions' per-cell values -- a loading has no spatial coordinate of its own, so what carries
+the gene program through space is the dimension it loads on.
+
+Dimensions are named `dim_{local,global}_{i}` with `i` the 0-based latent index, the same index
+the heatmap columns and `dims_kept` use.
+
+```{python}
+KS = (4, 8, 16, 32, 64, 128)
+SPLIT = 16               # k <= SPLIT: local, k >= SPLIT: global
+```
+
+```{python}
+#| label: moran-scale
+emb = dim_embedding_adata(adata, SEED)
+emb = emb[emb.obs[data_cols["condition_key"]] == CONDITION].copy()
+
+isc.tl.moran_scale(
+    emb,
+    ks=KS,
+    graph="knn",
+    split=SPLIT,
+    library_key=data_cols["sample_key"],
+    per_library=True,
+)
+# cfg.write_provenance(FIG_ID, datasets=[DATA], params={"seed": SEED, "cumulative_cutoff": CUMULATIVE_CUTOFF, "ks": KS, "split": SPLIT})
+```
+
+```{python}
+#| label: moran-auc-dims
+N_TOP_DIMS = 10
+isc.pl.moran_auc(
+    emb,
+    n_top=N_TOP_DIMS,
+    colors=LOCAL_GLOBAL,  # merged over the package's class colours, so 'other' stays grey
+    title="Moran's I AUC, all latent dimensions",
+    legend_kw=LEGEND_KW,
+    save=out / f"moran_auc_dims_seed{SEED}.png",
+)
+
+# The dimensions the AUC plot highlights, with the local index that ranks them.
+auc_stats = emb.uns["moran_scale"]["stats"].set_index("feature")
+for which, dims in zip(("local", "global"), isc.pl.top_local_global(emb, n_top=N_TOP_DIMS)):
+    print(f"Top {which} dimensions, most {which} first:")
+    print(auc_stats.loc[dims, ["local_index"]].to_string(), end="\n\n")
+```
+
+```{python}
+#| label: moran-curves-dims
+kept = dim_names("local", dims_kept["local"]) + dim_names("global", dims_kept["global"])
+# The top local / top global among ALL dimensions, as in the AUC plot above, restricted to the kept ones.
+top_local, top_global = isc.pl.top_local_global(emb, n_top=N_TOP_DIMS)
+top_kept = [d for d in top_local + top_global if d in kept]
+print(f"{len(top_kept)} of the {2 * N_TOP_DIMS} top dimensions were kept: {top_kept}")
+isc.pl.moran_curves(
+    emb,
+    genes=top_kept,
+    n_top=N_TOP_DIMS,  # no `features`: classes are ranked among all dimensions, so colours match the AUC plot
+    colors=LOCAL_GLOBAL,
+    title="Moran's I curves, dimensions kept at the cutoff",
+    legend_kw=LEGEND_KW,
+    save=out / f"moran_curves_dims_{STEM}.png",
+)
+```
+
+The AUC of every dimension in the gene loadings. A bar is coloured only when the dimension is
+among the top `N_TOP_DIMS` local or global of **all** dimensions, as in the AUC plot above.
+
+```{python}
+#| label: moran-auc-kept
+# Recomputed here: a later cell reuses the names `top_local` / `top_global` for a ranking within `kept`.
+top_local_all, top_global_all = isc.pl.top_local_global(emb, n_top=N_TOP_DIMS)  # over all dimensions
+fig = plot_moran_auc_selected(
+    emb.uns["moran_scale"]["stats"],
+    kept,
+    top_local=top_local_all,
+    top_global=top_global_all,
+    colors=LOCAL_GLOBAL,
+)
+fig.savefig(out / f"moran_auc_kept_{STEM}.png", bbox_inches="tight")
+plt.show()
+```
+
+Get the local index for each embedding dimension. `local_index` is
+`slope_local - slope_global`, so a dimension whose Moran's I falls away fastest as the
+neighbourhood grows ranks highest.
+
+```{python}
+#| label: moran-local-index
+moran_df = emb.uns["moran_scale"]["stats"].set_index("feature")
+
+for which in COMPONENTS:
+    ranked = moran_df.loc[dim_names(which, dims_kept[which]), "local_index"].sort_values(ascending=False)
+    print(f"{which} decoder, {len(ranked)} dims kept, most local first:")
+    print(ranked.to_string(), "\n")
+```
+
+The top local and top global dimensions of the AUC plot, drawn on the example slide of each
+condition. The ranking comes from the `CONDITION` cells only; the ND slide shows the same
+dimensions for comparison.
+
+```{python}
+#| label: top-dims-spatial
+emb_all = dim_embedding_adata(adata, SEED)  # all conditions; `emb` holds the CONDITION cells only
+top_dims = dict(zip(COMPONENTS, isc.pl.top_local_global(emb, n_top=N_TOP_DIMS)))
+moran_stats = emb.uns["moran_scale"]["stats"]
+
+for sample in cfg.slides(DATA).values():
+    on_slide = emb_all.obs[data_cols["sample_key"]].astype(str) == str(sample)
+    condition = emb_all.obs.loc[on_slide, data_cols["condition_key"]].iloc[0]  # named as in the data
+    for which, dims in top_dims.items():
+        fig = plot_dims_spatial(
+            emb_all,
+            dims,
+            sample=sample,
+            sample_key=data_cols["sample_key"],
+            style=st,
+            stats=moran_stats,
+            title=f"Top {len(dims)} {which} dimensions, {condition} slide {sample}",
+        )
+        fig.savefig(out / f"top_{len(dims)}_{which}_{condition}_{sample}.png", bbox_inches="tight")
+        plt.show()
+```
+
+### Gene loading dimension
+
+```{python}
+top_local, top_global = isc.pl.top_local_global(
+    emb, n_top=N_TOP, features=kept
+)
+print('most local :', top_local)
+print('most global:', top_global)
+```
+
+The most local dimension of the kept set, beside the genes it loads on, on the SHH example
+slide. The row is the eyeball check behind the Moran ranking: a dimension the analysis calls
+local should look grainier than one it calls global, and each gene panel carries the Pearson r
+between that gene and the dimension over the cells drawn.
+
+```{python}
+SCALE, DIM = "local", 18
+```
+
+```{python}
+#| label: dim-top-genes
+
+# Panels beside the dimension. Keep it <= N_TOP: past that the ranking of this dimension's
+# column reaches into genes that were selected for some other dimension.
+N_GENES_PANEL = 5
+
+fig, table = plot_dim_top_genes_spatial(
+    adata,
+    dim=DIM,
+    genes=loadings[SCALE],  # the gene x dim frame get_genes_dim returned for this decoder
+    which=SCALE,
+    prefix=SEED,
+    n_genes=N_GENES_PANEL,
+    layer_key=data_cols["layer_key"],
+    # figures/config.yml spells this slide's key `SSH`; the condition column says `SHH`.
+    sample=cfg.slides(DATA)[CONDITION],
+    sample_key=data_cols["sample_key"],
+    style=st,
+    size=3,
+    save=out / f"dim{DIM}_{SCALE}_top_genes_{STEM}.png",
+)
+table
+```
+
+How do the gene loadings and associated genes behave in distance to the SHH source or relative to each other?
+
+```{python}
+from src.decoder_stability import plot_dim_var_by_distance
+```
+
+```{python}
+fig, vbd_table = plot_dim_var_by_distance(
+    adata, SEED, DIM, dfs, which=SCALE, n_genes=3,
+    library_key=data_cols['sample_key'], library_id=cfg.slides(DATA)["SSH"],
+    layer_key=data_cols['layer_key'],show_scatter = False,
+    #pct = 0.9,
+    stack_vars = True
+)
+```
+
+Plot gene behaviour in distance to SHH source.
+
+```{python}
+import squidpy as sq
+sq.tl.var_by_distance(adata, cluster_key = 'SHH_zone', groups = 'SHH', library_key = data_cols['sample_key'])
+```
+
+```{python}
+sq.pl.var_by_distance(adata, var = ['PTCH1', 'GLI2', 'NEUROG2', 'SHH'], anchor_key = 'SHH_zone', show_scatter = False)
+```

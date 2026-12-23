@@ -1,0 +1,22 @@
+{
+  "dataset": "melton25",
+  "split": "val",
+  "baselines": {
+    "neighbour mean": {
+      "pearson_mean": 0.045618779387833534,
+      "ccc_mean": 0.032194189321775216,
+      "r2_median": -0.09377069977747277,
+      "cosine_mean": 0.6888283806919285,
+      "genes_r_gt_02": 45,
+      "n_genes": 979
+    },
+    "constant (train mean profile)": {
+      "pearson_mean": null,
+      "ccc_mean": 0.0,
+      "r2_median": -0.0011697587452552671,
+      "cosine_mean": 0.6737337267400757,
+      "genes_r_gt_02": 0,
+      "n_genes": 979
+    }
+  }
+}

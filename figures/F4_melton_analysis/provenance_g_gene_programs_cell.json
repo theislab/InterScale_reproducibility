@@ -1,0 +1,74 @@
+{
+  "figure_id": "F4_melton_analysis",
+  "written_at": "2026-11-04T16:02:52+00:00",
+  "repo": {
+    "path": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/InterScale_reproducibility",
+    "git_sha": "268d4fb"
+  },
+  "interscale": {
+    "path": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/interscale",
+    "git_sha": "4363aea"
+  },
+  "registry": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/interscale/config_files/registry.yaml",
+  "style_config": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/InterScale_reproducibility/figures/config.yml",
+  "datasets": {
+    "melton25": "/lustre/groups/ml01/projects/2024_spatial_long_range_GT_francesca.drummer/data/melton25_pp.h5ad"
+  },
+  "params": {
+    "panel": "g_gene_programs",
+    "masking": "cell",
+    "task": "node_reg",
+    "seed": 40,
+    "repro_seed": 40,
+    "layer_key": "log1p_norm",
+    "n_embed": 64,
+    "dims": null,
+    "cumulative_cutoff": 0.2,
+    "spacing": 2,
+    "n_top": 3,
+    "rank_by": "loading_x_sd",
+    "min_frac": 0.2,
+    "enforce_specificity": true,
+    "specificity_min": 1.5,
+    "dims_used": {
+      "local": [
+        59,
+        61,
+        2,
+        37,
+        44,
+        62,
+        6
+      ],
+      "global": [
+        61,
+        50,
+        2,
+        13,
+        7
+      ]
+    },
+    "n_genes": {
+      "local": 11,
+      "global": 11
+    },
+    "font_family": "Arial",
+    "label_fontsize": 5,
+    "out_dir": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/InterScale_reproducibility/figures/F4_melton_analysis/img"
+  },
+  "sweep": {
+    "id": "p5q4yr1n",
+    "entity": "francesca-drummer",
+    "project": "InterScale_hyperparameter_sweep",
+    "dataset": "melton25",
+    "task": "node_reg",
+    "model_type": "CombinedModel",
+    "run_ids": {
+      "40": "rn19heyd"
+    },
+    "h5ad": "/lustre/groups/ml01/projects/2024_spatial_long_range_GT_francesca.drummer/data/melton25_pp.h5ad",
+    "artifact_dir": "/lustre/groups/ml01/projects/2024_spatial_long_range_GT_francesca.drummer/wandb_artifacts",
+    "alias": "best",
+    "registry": "/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/interscale/config_files/registry.yaml"
+  }
+}

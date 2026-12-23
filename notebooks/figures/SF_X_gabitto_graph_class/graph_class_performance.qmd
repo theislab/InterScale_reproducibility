@@ -1,0 +1,196 @@
+---
+title: "Graph classification on Gabitto et al., 2024"
+subtitle: "ADNC level per window: GCN, PCATransformer and InterScale"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    embed-resources: true
+    fig-format: png
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+jupyter: interscale
+---
+
+## Purpose
+
+This notebook compares three models on graph classification of the Alzheimer's disease
+neuropathological change (ADNC: Not AD / Low / Intermediate / High) per 1500 µm window of the
+SEA-AD MERFISH data (Gabitto et al. 2024, 64 sections, 27 donors, `lognorm` layer):
+
+- **GCN**: `LocalModel`, the local graph convolution only.
+- **PCATransformer**: `GlobalModel`, a transformer on the PCA of expression.
+- **InterScale**: `CombinedModel`, the GCN followed by the transformer.
+
+The figure shows the test F1 per ADNC level, as mean ± SD over five seeds, with Welch t-tests of
+InterScale against each baseline.
+
+## Dependencies
+
+- **Data**: `gabitto24_pp.h5ad`, written by
+  `notebooks/exploration/gabitto24/1_graph_clas_setup.qmd`. The split is by donor: train 19
+  donors, validation 4 and test 4, with one donor per ADNC level in validation and in test.
+- **Stage 1** (`graph_class_hparams` in `config_files/sweeps.yml`): one random hyperparameter
+  search per model, 60 trials at seed 40, ranked on `val_f1_macro`.
+- **Stage 2** (`graph_class` in `config_files/sweeps.yml`): the top-3 stage-1 configurations and
+  the baseline, each at seeds 40–44. The configurations are in
+  `interscale/config_files/sweeps/stability_gabitto24_<local|global|combined>_candidates.yaml`.
+- The analysis code is `src/graph_clas_figure.py`, tested in `tests/test_graph_clas_figure.py`.
+
+## Output
+
+All files go to `figures/SF_X_gabitto_graph_class/`:
+
+- `stage1_val_f1.png`: validation F1 of every finished stage-1 trial, per model.
+- `stage1_test_f1.png`: per-level test F1 of every finished stage-1 trial, per model.
+- `test_f1_per_condition.png`: the figure.
+
+## Setup
+
+```{python}
+#| label: setup
+import sys
+from pathlib import Path
+
+FIG_ID = "SF_X_gabitto_graph_class"
+
+# `__file__` exists in the py:percent twin but not in the notebook, so resolve both ways.
+HERE = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd().resolve()
+REPO = HERE.parents[2]                      # notebooks/figures/<FIG_ID>/ -> repo root
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))           # the ROOT, never REPO/"src"
+
+import pandas as pd
+
+from src import load
+from src import graph_clas_figure as G
+
+cfg = load(start=HERE)
+st = cfg.style                              # FigureStyle, rcParams already applied
+out = cfg.fig_dir(FIG_ID)                   # -> figures/SF_X_gabitto_graph_class/
+
+# Analysis parameters. They define the analysis, so they live here and not in a config file.
+DATASET = "gabitto24"
+TITLE = "Gabitto et al., 2024"
+METRIC = "val_f1_macro"     # chooses the configuration; test is never used
+TIE_METRIC = "val_loss"     # lower wins among configurations tied on METRIC
+SELECTION_RULE = "mean"     # "mean": best mean over seeds; "stable": best mean - SD
+REFERENCE = "InterScale"    # every Welch test compares this model with one baseline
+TOP_K = 3                   # stage-1 configurations carried into stage 2
+CONDITIONS = ["Not AD", "Low", "Intermediate", "High"]  # ordinal ADNC order on the x axis
+FIGSIZE = (7.0, 5.0)        # four conditions need more width than the two-class default
+
+PROJECT = cfg.wandb_project_for(DATASET)
+ENTITY = cfg.wandb_entity
+PALETTE = st.palette("Models")
+# Legends sit outside the axes so they never cover data or significance brackets.
+LEGEND_KW = {**st.legend_kw, "loc": "center left", "bbox_to_anchor": (1.0, 0.5)}
+STAGE1 = cfg.sweep(DATASET, "graph_class_hparams")
+STAGE2 = cfg.sweep(DATASET, "graph_class")
+TEST_COLS = [f"test_f1_{c}" for c in CONDITIONS]
+print(f"wandb project: {ENTITY}/{PROJECT}")
+print("stage 1:", STAGE1)
+print("stage 2:", STAGE2)
+```
+
+# A. Stage 1: hyperparameter search
+
+Each point is one hyperparameter configuration trained once, at seed 40. The spread therefore
+shows how much the score depends on the hyperparameters, not on the seed.
+
+```{python}
+#| label: stage1-load
+s1_all = G.load_sweep_runs(STAGE1, project=PROJECT, entity=ENTITY, finished_only=False)
+counts = s1_all.groupby(["model", "state"]).size().unstack(fill_value=0)
+counts["sweep_id"] = pd.Series(STAGE1)
+counts
+```
+
+```{python}
+#| label: stage1-summary
+s1 = s1_all[s1_all.state == "finished"]
+summary = s1.groupby("model")[METRIC].describe()[["count", "mean", "std", "min", "50%", "max"]]
+top = (
+    s1.sort_values(METRIC, ascending=False)
+    .groupby("model")
+    .head(TOP_K)[["model", "run_id", METRIC, "test_f1_macro"]]
+    .reset_index(drop=True)
+)
+display(summary.round(4))
+top.round(4)
+```
+
+```{python}
+#| label: stage1-plot
+fig, ax = G.plot_stage1_val(s1, PALETTE, metric=METRIC, title=TITLE, title_kw=st.title_kw)
+fig.savefig(out / "stage1_val_f1.png", bbox_inches="tight")
+```
+
+The per-level test F1 of the same trials describes the search only; no configuration is chosen
+on it.
+
+```{python}
+#| label: stage1-test-plot
+fig, ax = G.plot_stage1_condition(s1, PALETTE, title=TITLE, legend_kw=LEGEND_KW, title_kw=st.title_kw,
+                                  conditions=CONDITIONS, figsize=FIGSIZE)
+fig.savefig(out / "stage1_test_f1.png", bbox_inches="tight")
+```
+
+Two things set the spread of a model's score: the hyperparameters (SD over the stage-1 trials,
+one seed each) and the seed (SD over the five seeds of one configuration in stage 2, averaged
+over its four configurations). The Spearman correlation between validation and test macro F1
+over the stage-1 trials says whether validation F1 can rank configurations at all.
+
+```{python}
+#| label: spread
+COLS = [METRIC, "test_f1_macro"] + TEST_COLS
+s2 = G.load_stage2_runs(STAGE2, project=PROJECT, entity=ENTITY)
+spread = pd.concat(
+    {
+        "hyperparameters (stage 1)": s1.groupby("model")[COLS].std(),
+        "seed (stage 2)": s2.groupby(["model", "arm"])[COLS].std().groupby("model").mean(),
+    },
+    axis=1,
+)
+spread[("val vs test macro F1", "spearman")] = s1.groupby("model").apply(
+    lambda g: g[METRIC].corr(g.test_f1_macro, method="spearman")
+)
+spread.round(3).T
+```
+
+# B. Stage 2: test F1 across seeds
+
+One configuration per model is chosen on mean validation F1 over seeds. Ties go to the lower
+mean validation loss. Its per-level test F1 is then shown over the five seeds. Welch's unpaired
+t-test compares InterScale with each baseline per level, because seed 40 of one architecture
+shares no initialisation with seed 40 of another. The p-values are not corrected for multiple
+tests: ns p ≥ 0.05, \* p < 0.05, \*\* p < 0.01, \*\*\* p < 0.001.
+
+The error bars show training randomness on one donor-level split. The test split holds one
+donor per ADNC level, so each level's score describes that one donor.
+
+```{python}
+#| label: stage2-arms
+arms = s2.groupby(["model", "arm"])[[METRIC, "test_f1_macro"]].agg(["mean", "std"])
+arms.round(4)
+```
+
+```{python}
+#| label: stage2
+chosen = G.select_arms(s2, rule=SELECTION_RULE, metric=METRIC, tie_metric=TIE_METRIC)
+long = G.per_condition_f1(s2, chosen)
+tests = G.welch_tests(long, reference=REFERENCE)
+display(chosen.round(4))
+display(long.groupby(["condition", "model"]).f1.agg(["mean", "std", "count"]).round(4))
+tests.round(4)
+```
+
+```{python}
+#| label: stage2-plot
+fig, ax = G.plot_condition_f1(long, tests, PALETTE, title=TITLE, legend_kw=LEGEND_KW,
+                              title_kw=st.title_kw, conditions=CONDITIONS, figsize=FIGSIZE)
+fig.savefig(out / "test_f1_per_condition.png", bbox_inches="tight")
+```

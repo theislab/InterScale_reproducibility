@@ -1,0 +1,143 @@
+---
+title: "Attention matrix analysis"
+subtitle: "Net flow cell-type interaction matrix (melton25, cell-masking, seed = 40)"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    embed-resources: true
+    fig-format: png
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+jupyter: interscale-repro
+---
+
+# Attention matrix analysis
+
+Goals of this notebook: 
+
+- cell-type by cell-type interaction matrix
+- Sender stream plot with sinks
+
+## Imports and load data + models
+
+```{python}
+#| label: setup
+import sys
+from itertools import combinations
+from pathlib import Path
+
+import h5py
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from scipy.stats import spearmanr
+
+REPO = Path("/ictstr01/home/icb/francesca.drummer/1-Projects/A3_InterScale/InterScale_reproducibility")
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))  # the ROOT, never REPO/"src" -- src/wandb.py shadows real wandb
+
+from src import load, load_sweep_models
+
+from interscale.evaluation import plot_global_directionality
+from interscale.evaluation.net_streams import compute_hierarchical_net_flow
+```
+
+
+```{python}
+
+DATA = "melton25"
+TASK = "node_reg"  # cell-masking 
+
+# Load figure config (including cell type colors)
+cfg = load(start=REPO)
+st = cfg.style  # applies figures/config.yml's rcParams: dpi, font, sizes, title weight
+data_cols = cfg.data(DATA)
+
+FIGURE_ID = "F4_melton_analysis"
+out_dir = cfg.fig_dir(FIGURE_ID) / "img"
+out_dir.mkdir(parents=True, exist_ok=True)
+
+
+def save(ax, stem):
+    """Write a figure as .pdf (for the manuscript) and .png (for looking at)."""
+    for suffix in ("pdf", "png"):
+        ax.figure.savefig(out_dir / f"{stem}.{suffix}", bbox_inches="tight")
+
+# Load model config (e.g. model seed)
+model_info = cfg.model(DATA)
+
+# Load data
+sweep = load_sweep_models(DATA, TASK, model_info["wandb_id"], seeds=[model_info["seed"]])
+adata = sweep.read_adata()
+
+# Load model
+adata, model = sweep.run_inference(adata, model_info["seed"], prefix=f"{model_info['seed']}")
+```
+
+
+## Net flow
+
+Plot *cell-type*-by-*cell-type* interaction matrix using `net_flow`.
+
+```{python}
+res = compute_hierarchical_net_flow(
+    adata, sample_key=data_cols["sample_key"], window_key = data_cols["window_key"], cell_type_col=data_cols["cell_type_key"], attn_matrix_key = f"{model_info['seed']}_attn_matrix", compute_net=True
+)
+ax = plot_global_directionality(res['all_samples']['mean'], res['all_samples']['std'], only_positive=True, title="Net flow",figsize=(8, 6))
+save(ax, "net_flow_all_samples")
+
+res = compute_hierarchical_net_flow(
+    adata, sample_key=data_cols["sample_key"], window_key=data_cols["window_key"], cell_type_col=data_cols["cell_type_key"],
+    attn_matrix_key=f"{model_info['seed']}_attn_matrix", compute_net=True, condition_key=data_cols["condition_key"],
+)
+ax = plot_global_directionality(res['T1D']['mean'], res['T1D']['std'], only_positive=True, title="Net flow - T1D",figsize=(8, 6))
+save(ax, "net_flow_T1D")
+ax = plot_global_directionality(res['ND']['mean'], res['ND']['std'], only_positive=True, title="Net flow - ND",figsize=(8, 6))
+save(ax, "net_flow_ND")
+```
+
+## Spatial net stream
+
+```{python}
+from interscale.evaluation.net_streams import plot_all_spatial_net_streams
+
+RUN_NET_STREAMS = True
+CONDITION = "Ctrl"  # "Ctrl" or "T1D" -- picks the example slide from figures/config.yml
+EXAMPLE_FOV = cfg.slides(DATA)[CONDITION]
+
+for cell in ["Alpha", "Ductal", "Acinar", "Immune"]:
+    fig, ax = plt.subplots(figsize=(7, 5))
+    cell_list = [cell, "Beta"]
+    dummy_categories = cell_list + ["Other"]
+    adata.obs["dummy"] = pd.Categorical(
+        adata.obs[data_cols["cell_type_key"]].apply(lambda x: x if x in cell_list else "Other"),
+        categories=dummy_categories,  # fixes the category order to match `colors` below
+    )
+    colors = [st.cell_types(DATA)[c] for c in cell_list]  # figures/config.yml palette
+    colors.append("#999999")  # grey for 'Other'
+    adata.uns["dummy_colors"] = colors
+
+    plot_all_spatial_net_streams(
+        adata,
+        fov_id=EXAMPLE_FOV,
+        fov_key=data_cols["sample_key"],
+        window_key=data_cols["window_key"],
+        attn_matrix_key=f"{model_info['seed']}_attn_matrix",
+        k_dist=0.08,
+        density=1,
+        size=20,
+        ax=ax,
+        title=f"Net Flows: {cell_list[0]} vs {cell_list[1]}",
+        inter_only=True,
+        cell_type_col="dummy",
+        alpha=0.5,
+        cell_list=cell_list,
+    )
+    plt.tight_layout()
+    plt.show()
+```

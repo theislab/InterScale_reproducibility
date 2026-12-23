@@ -1,0 +1,151 @@
+# Every wandb sweep/run id a figure script needs, in one place.
+#
+# These used to live as module-level constants (`SWEEP_ID = "z63vmk20"`) in individual scripts
+# and in notebook cells, so the same sweep was written out in several files and a superseded
+# one was indistinguishable from a current one. Read them with:
+#
+#   cfg.sweep("melton25", "component_ablation")           -> {'global_only': ..., 'local_global': ...}
+#   cfg.sweep("melton25", "component_ablation", "local_global")
+#
+# Keys are `dataset -> analysis -> arm`. Use `all` as the arm when an analysis has only one.
+# Dataset keys are the registry's (see interscale/config_files/registry.yaml); the loader
+# normalises the older spellings (Melton_Jimenez, cosmx, ...) onto them.
+
+entity: francesca-drummer
+project: InterScale_hyperparameter_sweep
+
+# Datasets whose sweeps live in their own wandb project instead of `project` above.
+# Read with cfg.wandb_project_for(dataset).
+projects:
+  vannan25: vannan25
+  gabitto24: gabitto24
+
+# Download cache for the checkpoints `src/sweep_models.py` reads out of a sweep, one subdirectory
+# per run id. It belongs here rather than in the registry because it holds wandb artifacts, not
+# results -- and because the runs' own `model.save` trees are exactly what it exists to outlive.
+artifact_cache: /lustre/groups/ml01/projects/2024_spatial_long_range_GT_francesca.drummer/wandb_artifacts
+
+sweeps:
+
+  melton25:
+    # Cell-type x cell-type net flow, GlobalModel vs CombinedModel.
+    component_ablation:
+      global_only: 5pk6w5t5
+      local_global: 5yluk4yv
+    # Trained on melton25.h5ad (979 genes). Cannot be loaded against melton25_pp.h5ad.
+    decoder_stability:
+      cell: f0ob49zb
+      gene: 4ztsppu8
+    # Retrains the gene arm on melton25_pp (678 genes); supersedes 4ztsppu8. There is no
+    # cell-masking seed sweep for melton25 yet.
+    decoder_stability_pp:
+      gene: k0y6dgk6
+    # STAGE 2 (robustness) seed sweeps on melton25_pp (678 genes), split_fov -- held-out FOVs, so
+    # every donor, condition and slide is in all three splits. Five seeds (40-44), CombinedModel,
+    # everything but optim.seed pinned to that arm's stage-1 winner. These carry the attention the
+    # interaction analysis reads; `decoder_stability*` above is the older, superseded pair.
+    #
+    #   gene  config_files/sweeps/seed_loss_pearson_melton25_gene.yaml, task node_reg_genemask
+    #         (400 epochs / patience 25, raised from stage 1 -- see that file's header)
+    #   cell  config_files/sweeps/seed_loss_pearson_melton25_cell.yaml, task node_reg
+    #
+    # The cell arm is the manuscript model: the paper uses and describes cell masking only.
+    # Its sweep yaml and RECORD.md still call it a negative control; that banner is out of date.
+    seed_loss_pearson:
+      gene: 5i6bgrce
+      cell: p5q4yr1n
+    # Embedding-dimension sweep (reviewer R1.5): the cell arm above with only model.n_embed
+    # changed, seeds 40-44. ne64 is the manuscript model itself (E*), not a retrain.
+    # interscale/config_files/sweeps/emb_sweep_melton25_cell_ne<E>.yaml
+    emb_sweep:
+      ne16: rn46znyl  # replaces yhjsmamd, whose first run died on a full /tmp on supergpu40
+      ne32: a4jvqr3c
+      ne64: p5q4yr1n
+      ne128: qu7rs8sp
+    best_recon:
+      all: sio2fsjm
+    sliding_window:
+      all: z63vmk20
+    # WARNING: both 8a7ycqw7 and 8v6uc6k4 were launched with --model_type GlobalModel and
+    # type_gex_embedding None (19,346 parameters each, identical results on shared arms). There is
+    # no CombinedModel seed sweep for melton25 graph classification; the stage-2 template
+    # interscale/config_files/sweeps/stability_melton25_combined_candidates.yaml was never run.
+    graph_class:
+      GNN: 6qip4qz4             # LocalModel
+      InterScale: 8a7ycqw7      # GlobalModel, NOT InterScale -- see warning above
+      PCATransformer: 8v6uc6k4  # GlobalModel
+
+  legnini23:
+    seed_stability:
+      cell: ze40fzaz
+      gene: dty3dlk3
+    # Embedding-dimension sweep (reviewer R1.5): the manuscript cell-masking model (txiad640,
+    # n_embed 16, config_files/models.yml) with only model.n_embed changed, seeds 40-44.
+    # ne16 is the manuscript model itself (E*), not a retrain.
+    # interscale/config_files/sweeps/emb_sweep_legnini23_cell_ne<E>.yaml
+    emb_sweep:
+      ne16: txiad640
+      ne32: wztx1br9
+      ne64: 9ksf2f51
+      ne128: fbffh0xz
+    overlap_ladder:
+      all: ghyigj4d
+
+  # The model type of each chen22 / damond19 sweep below is the --model_type its runs were
+  # launched with (W&B run metadata). Robustness sweeps: each also varies pct_mask_nodes (and
+  # for damond19 the radius); the figure scripts plot chen22 at pct_mask_nodes 0.5 and damond19
+  # at pct_mask_nodes 0, radius 0.
+  chen22:
+    graph_class:
+      GNN: 39pecmnt             # LocalModel
+      InterScale: 3pfj292b      # CombinedModel
+      PCATransformer: tohmr60x  # GlobalModel, type_gex_embedding=PCA
+    node_class:
+      GNN: 8zpa634k             # LocalModel
+      InterScale: mg6bc24j      # CombinedModel
+      PCATransformer: 0vn9y1n5  # GlobalModel, type_gex_embedding=PCA
+  damond19:
+    graph_class:
+      GNN: pzz25qfw             # LocalModel
+      InterScale: 463vbe99      # CombinedModel
+      PCATransformer: 8jvwjnba  # GlobalModel, type_gex_embedding=PCA
+
+  vannan25:
+    # Graph classification of disease_status (Control / Disease) per sliding window, wandb
+    # project `vannan25`. Arm keys are the figure labels and palettes.Models keys.
+    #
+    # STAGE 1: random hyperparameter search, 4 agents x 15 trials, every trial at seed 40,
+    # ranked on val_f1_macro. interscale/config_files/sweeps/hyperparameters_vannan25.yaml.
+    # Finished / failed (CUDA OOM): GCN 60/0, PCATransformer 48/12, InterScale 48/12.
+    graph_class_hparams:
+      GCN: r5hio864             # LocalModel
+      PCATransformer: i10syb73  # GlobalModel, type_gex_embedding=PCA
+      InterScale: fe2jkvm4      # CombinedModel
+    # STAGE 2: top-3 stage-1 configurations + baseline, seeds 40-44, one sweep per model.
+    # interscale/config_files/sweeps/stability_vannan25_<local|global|combined>_candidates.yaml.
+    # Candidates ranked on val_f1_macro, ties broken by lower val_loss: most PCATransformer and
+    # InterScale trials tie at val_f1_macro 0.9889. Launched 2026-12-14; PCATransformer and
+    # InterScale agents run on 80 GB GPUs (stage-1 OOM'd on 20 and 32 GB at batch size 16).
+    graph_class:
+      GCN: jb3dzgzj
+      PCATransformer: ijhz91yi
+      InterScale: eafccnt9
+
+  gabitto24:
+    # Graph classification of ADNC (Not AD / Low / Intermediate / High) per 1500 um window of
+    # the SEA-AD MERFISH data, lognorm layer, wandb project `gabitto24`. Split by donor: val and
+    # test hold one donor per ADNC level.
+    #
+    # STAGE 1: random hyperparameter search, 4 agents x 15 trials at seed 40, ranked on
+    # val_f1_macro. interscale/config_files/sweeps/hyperparameters_gabitto24.yaml.
+    # Finished / failed: 60/0 for every model.
+    graph_class_hparams:
+      GCN: hz5cd8hk             # LocalModel
+      PCATransformer: 8krnqjwk  # GlobalModel, type_gex_embedding=PCA
+      InterScale: soz25naf      # CombinedModel
+    # STAGE 2: top-3 stage-1 configurations + baseline, seeds 40-44, 20/20 runs finished per model.
+    # interscale/config_files/sweeps/stability_gabitto24_<local|global|combined>_candidates.yaml.
+    graph_class:
+      GCN: q5fk8n4h
+      PCATransformer: y97h9o86
+      InterScale: vng1c3zh
