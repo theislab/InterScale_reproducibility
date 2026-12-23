@@ -127,11 +127,11 @@ RUN_LABEL_PERMUTATION = True
 if RUN_LABEL_PERMUTATION:
     s1 = run_spatial_permutation_test(
         adata,
-        n_permutations=1000,
+        n_permutations=100,
         window_key=data_cols["window_key"],
-        sample_key=data_cols["sample"],
-        condition_key=data_cols["condition"],
-        cell_type_col=data_cols["cell_type"],
+        sample_key=data_cols["sample_key"],
+        condition_key=data_cols["condition_key"],
+        cell_type_col=data_cols["cell_type_key"],
         attn_matrix_key=f"{SEED}_attn_matrix",
         compute_net=True,
         random_seed=42,
@@ -142,7 +142,9 @@ if RUN_LABEL_PERMUTATION:
 if RUN_LABEL_PERMUTATION:
     for condition in ("T1D", "ND"):
         # (fig, axes); save() reads .figure off the axes, so both panels go into one file.
-        fig, axes = plot_permutation_comparison(s1, condition_name=condition, figsize=(14, 6))
+        fig, axes = plot_permutation_comparison(
+            s1, condition_name=condition, figsize=(14, 6), cmap=st.attention_cmap
+        )
         save(axes[0], f"label_null_matrix_{condition}_{SEED}")
 ```
 
@@ -208,15 +210,24 @@ it should reproduce the sweep model it took its config from. Against run `rn19he
 the same epoch 57 and matched every validation metric to four decimals: `val_pearson_corr` 0.08016
 against 0.08025, `val_r2` -0.03232 against -0.03233, `val_loss` equal at 0.01327.
 
-**Prediction decays with the shuffle, the net flow does not.** `val_pearson_corr` falls from
-0.080 to 0.0009 across the six levels, a correlation of -0.98 with the level. The aggregate
-absolute net flow below does not follow it (correlation -0.32): levels 10% and 80% sit above
-level 0, and only 100% is clearly lowest. `compute_hierarchical_net_flow` rescales each window's
-attention to a maximum of 1, so this measure reports how concentrated the attention is rather
-than how strong it is.
+**Prediction decays with the shuffle.** `val_pearson_corr` falls from 0.080 at level 0 to 0.0009
+at level 100, a correlation of -0.98 with the level.
+
+**The panels show four of the six levels: 10, 20, 50 and 100 percent.** Level 0 and level 80 are
+trained and listed above, and all six are in `partial_permutation_signal.csv`, but they are left
+out of the plots. That matters for how the curve reads: over all six levels the aggregate
+absolute net flow correlates with the level at only -0.32, because 10% and 80% both sit above
+level 0. Across the four shown it falls steadily. `compute_hierarchical_net_flow` rescales each
+window's attention to a maximum of 1, so this measure reports how concentrated the attention is
+rather than how strong it is.
 
 ```{python}
 #| label: gex-load
+# Levels shown in the panels below. All six are trained and listed in the table above; 0% and
+# 80% are left out of the plots. Dropping 0% also drops the reference panel, so the matrices
+# are read against each other rather than against the untouched data.
+PLOT_LEVELS = (10, 20, 50, 100)
+
 gex_dir = cfg.fig_dir(FIGURE_ID) / "gex_shuffle"
 gex_flows = gex_manifest = None
 try:
@@ -235,10 +246,11 @@ else:
 #| label: gex-signal
 if gex_flows:
     signal = level_signal_table(gex_flows)
-    signal.to_csv(gex_dir / "partial_permutation_signal.csv", index=False)
+    signal.to_csv(gex_dir / "partial_permutation_signal.csv", index=False)  # all six levels
     # From the table itself, so this section does not depend on the label one having run.
     cell_types = sorted(signal["cell_type"].unique())
-    fig, ax = plot_signal_curves(signal, st.cell_types(DATA, cell_types))
+    shown = signal[signal["level_pct"].isin(PLOT_LEVELS)]
+    fig, ax = plot_signal_curves(shown, st.cell_types(DATA, cell_types))
     ax.set_title("Net flow signal against expression permutation", **st.title_kw)
     save(ax, "gex_shuffle_signal")
 ```
@@ -250,7 +262,9 @@ if gex_flows:
         fig, axes = plot_level_matrices(
             gex_flows,
             condition,
-            st.divergent_cmap,
+            st.attention_cmap,  # same key as the label panels above
+            levels=PLOT_LEVELS,
+            n_cols=2,  # four panels read better as a square than as three plus a gap
             title=f"{condition}: net flow by permutation level",
             title_kw=st.title_kw,
         )

@@ -61,6 +61,7 @@ from src.decoder_stability import (
 )
 from src.figure_style import INK_2  # the repo's neutral grey for figure furniture
 from src.gene_programs import plot_term_bars, top_terms
+from src.gene_rank_utils import condition_rank_table, plot_condition_ranks
 
 ```
 
@@ -265,9 +266,29 @@ for metric in GENE_RANK_METRICS:
                     layers_local_pred = f'{SEED}_y_pred_local',
                     layers_global_pred = f'{SEED}_y_pred_global',
                     metric =metric)
-    gene_ranks(merged_df)
+    gene_ranks(
+        merged_df,
+        legend_kw={"loc": "center left", "bbox_to_anchor": (1.0, 0.5), **st.legend_kw},
+        save=out / f"gene_ranks_{metric}.png",
+    )
 ```
 
 ```{python}
-gene_ranks(merged_df)
+TOP_N = 5  # analysis parameter: genes labelled per direction and panel
+
+condition_palette = st.palette(DATA)["condition"]
+
+
+for metric in GENE_RANK_METRICS:
+    table = condition_rank_table(
+        adata,
+        conditions,
+        metric=metric,
+        condition_key=condition_key,
+        layer_key=data_cols["layer_key"],
+        local_layer=f"{SEED}_y_pred_local",
+        global_layer=f"{SEED}_y_pred_global",
+    )
+    fig = plot_condition_ranks(table, conditions, metric, palette=condition_palette, style=st, top_n=TOP_N)
+    fig.savefig(out / f"{metric}_gene_ranks_condition.png", bbox_inches="tight")
 ```

@@ -137,6 +137,7 @@ def plot_permutation_comparison(
     vlim_obs=None,
     vlim_null=None,
     figsize=(14, 6),
+    cmap=None,
 ):
     """Plots side-by-side comparison of observed net flows versus null model net flows.
 
@@ -159,7 +160,11 @@ def plot_permutation_comparison(
         If None and shared_scale=False, derived from maximum absolute null flow.
     figsize : tuple
         Dimensions of the output figure.
+    cmap : str or Colormap or None
+        Divergent colormap for both heatmaps. Pass ``cfg.style.attention_cmap`` so this figure
+        and the GEX-shuffling grids read as one. ``None`` keeps the previous default.
     """
+    cmap = cmap or "coolwarm"  # only for a caller that predates the argument
     obs_df = stat_summary[condition_name]["observed"]
     null_df = stat_summary[condition_name]["null_mean"]
     p_vals = stat_summary[condition_name]["p_values"]
@@ -197,7 +202,7 @@ def plot_permutation_comparison(
     sns.heatmap(
         obs_df,
         ax=axes[0],
-        cmap="coolwarm",
+        cmap=cmap,
         center=0,
         vmin=vmin_obs,
         vmax=vmax_obs,
@@ -216,7 +221,7 @@ def plot_permutation_comparison(
     sns.heatmap(
         null_df,
         ax=axes[1],
-        cmap="coolwarm",
+        cmap=cmap,
         center=0,
         vmin=vmin_null,
         vmax=vmax_null,

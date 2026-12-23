@@ -1,0 +1,199 @@
+---
+title: "Graph classification on Vannan et al., 2025"
+subtitle: "Disease status per sliding window: GCN, PCATransformer and InterScale"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    embed-resources: true
+    fig-format: png
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+jupyter: interscale
+---
+
+## Purpose
+
+This notebook compares three models on graph classification of `disease_status`
+(Control / Disease) per sliding window of the Vannan et al. 2025 Xenium lung data:
+
+- **GCN**: `LocalModel`, the local graph convolution only.
+- **PCATransformer**: `GlobalModel`, a transformer on the PCA of expression.
+- **InterScale**: `CombinedModel`, the GCN followed by the transformer.
+
+The figure shows the test F1 per condition, as mean ± SD over five seeds, with Welch t-tests of
+InterScale against each baseline.
+
+## Dependencies
+
+- **Stage 1** (`graph_class_hparams` in `config_files/sweeps.yml`): one random hyperparameter
+  search per model, 60 trials at seed 40, ranked on `val_f1_macro`.
+- **Stage 2** (`graph_class` in `config_files/sweeps.yml`): the top-3 stage-1 configurations and
+  the baseline, each at seeds 40–44. The configurations are in
+  `interscale/config_files/sweeps/stability_vannan25_<local|global|combined>_candidates.yaml`.
+  Section B runs only when the stage-2 sweep ids are in `sweeps.yml`.
+- The analysis code is `src/graph_clas_figure.py`, tested in `tests/test_graph_clas_figure.py`.
+
+## Output
+
+All files go to `figures/SF_X_vannan_graph_class/`:
+
+- `stage1_val_f1.png`: validation F1 of every finished stage-1 trial, per model.
+- `stage1_test_f1.png`: per-condition test F1 of every finished stage-1 trial, per model.
+- `test_f1_per_condition.png`: the figure.
+
+## Setup
+
+```{python}
+#| label: setup
+import sys
+from pathlib import Path
+
+FIG_ID = "SF_X_vannan_graph_class"
+
+# `__file__` exists in the py:percent twin but not in the notebook, so resolve both ways.
+HERE = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd().resolve()
+REPO = HERE.parents[2]                      # notebooks/figures/<FIG_ID>/ -> repo root
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))           # the ROOT, never REPO/"src"
+
+import pandas as pd
+
+from src import load
+from src import graph_clas_figure as G
+
+cfg = load(start=HERE)
+st = cfg.style                              # FigureStyle, rcParams already applied
+out = cfg.fig_dir(FIG_ID)                   # -> figures/SF_X_vannan_graph_class/
+
+# Analysis parameters. They define the analysis, so they live here and not in a config file.
+DATASET = "vannan25"
+TITLE = "Vannan et al., 2025"
+METRIC = "val_f1_macro"     # chooses the configuration; test is never used
+TIE_METRIC = "val_loss"     # lower wins among configurations tied on METRIC
+SELECTION_RULE = "mean"     # "mean": best mean over seeds; "stable": best mean - SD
+REFERENCE = "InterScale"    # every Welch test compares this model with one baseline
+TOP_K = 3                   # stage-1 configurations carried into stage 2
+
+PROJECT = cfg.wandb_project_for(DATASET)
+ENTITY = cfg.wandb_entity
+PALETTE = st.palette("Models")
+# Legends sit outside the axes so they never cover data or significance brackets.
+LEGEND_KW = {**st.legend_kw, "loc": "center left", "bbox_to_anchor": (1.0, 0.5)}
+STAGE1 = cfg.sweep(DATASET, "graph_class_hparams")
+try:
+    STAGE2 = cfg.sweep(DATASET, "graph_class")
+except KeyError:
+    STAGE2 = None
+print(f"wandb project: {ENTITY}/{PROJECT}")
+print("stage 1:", STAGE1)
+print("stage 2:", STAGE2 or "not run yet")
+```
+
+# A. Stage 1: hyperparameter search
+
+Each point is one hyperparameter configuration trained once, at seed 40. The spread therefore
+shows how much the score depends on the hyperparameters, not on the seed.
+
+```{python}
+#| label: stage1-load
+s1_all = G.load_sweep_runs(STAGE1, project=PROJECT, entity=ENTITY, finished_only=False)
+counts = s1_all.groupby(["model", "state"]).size().unstack(fill_value=0)
+counts["sweep_id"] = pd.Series(STAGE1)
+counts
+```
+
+```{python}
+#| label: stage1-summary
+s1 = s1_all[s1_all.state == "finished"]
+summary = s1.groupby("model")[METRIC].describe()[["count", "mean", "std", "min", "50%", "max"]]
+top = (
+    s1.sort_values(METRIC, ascending=False)
+    .groupby("model")
+    .head(TOP_K)[["model", "run_id", METRIC, "test_f1_macro"]]
+    .reset_index(drop=True)
+)
+n_at_max = s1.groupby("model")[METRIC].apply(lambda v: int((v == v.max()).sum()))
+summary["n_trials_at_max"] = n_at_max
+display(summary.round(4))
+top.round(4)
+```
+
+When several trials share the maximal validation F1 (`n_trials_at_max` > 1), validation F1
+cannot rank them. The validation split holds one control patient, so a misclassified window of
+that patient is enough to change the score.
+
+```{python}
+#| label: stage1-plot
+fig, ax = G.plot_stage1_val(s1, PALETTE, metric=METRIC, title=TITLE, title_kw=st.title_kw)
+fig.savefig(out / "stage1_val_f1.png", bbox_inches="tight")
+```
+
+The test F1 of the same trials shows what the saturated validation F1 hides. This plot only
+describes the search: no configuration is chosen on it.
+
+```{python}
+#| label: stage1-test-plot
+fig, ax = G.plot_stage1_condition(s1, PALETTE, title=TITLE, legend_kw=LEGEND_KW, title_kw=st.title_kw)
+fig.savefig(out / "stage1_test_f1.png", bbox_inches="tight")
+```
+
+Two things set the spread of a model's score: the hyperparameters (SD over the stage-1 trials,
+one seed each) and the seed (SD over the five seeds of one configuration in stage 2, averaged
+over its four configurations). The Spearman correlation between validation F1 and test Control
+F1 over the stage-1 trials says whether validation F1 can rank configurations at all.
+
+```{python}
+#| label: spread
+COLS = ["val_f1_macro", "test_f1_Control", "test_f1_Disease"]
+spread = pd.concat(
+    {"hyperparameters (stage 1)": s1.groupby("model")[COLS].std()}, axis=1
+)
+if STAGE2 is not None:
+    s2_all = G.load_stage2_runs(STAGE2, project=PROJECT, entity=ENTITY)
+    spread = spread.join(
+        pd.concat({"seed (stage 2)": s2_all.groupby(["model", "arm"])[COLS].std().groupby("model").mean()}, axis=1)
+    )
+spread[("val vs test Control", "spearman")] = s1.groupby("model").apply(
+    lambda g: g[METRIC].corr(g.test_f1_Control, method="spearman")
+)
+spread.round(3)
+```
+
+# B. Stage 2: test F1 across seeds
+
+One configuration per model is chosen on mean validation F1 over seeds. Ties go to the lower
+mean validation loss, the same rule that picked the stage-2 candidates. Its per-condition test
+F1 is then shown over the five seeds. Welch's unpaired t-test compares InterScale with each
+baseline per condition, because seed 40 of one architecture shares no initialisation with seed
+40 of another. The p-values are not corrected for multiple tests:
+ns p ≥ 0.05, \* p < 0.05, \*\* p < 0.01, \*\*\* p < 0.001.
+
+The error bars show training randomness on one patient-level split. The test split holds one
+control patient and four disease patients, so the Control score describes that one patient.
+
+```{python}
+#| label: stage2
+if STAGE2 is None:
+    print("Stage 2 has not run. Add the stage-2 sweep ids as `graph_class` for vannan25 in "
+          "config_files/sweeps.yml and render again.")
+else:
+    s2 = G.load_stage2_runs(STAGE2, project=PROJECT, entity=ENTITY)
+    chosen = G.select_arms(s2, rule=SELECTION_RULE, metric=METRIC, tie_metric=TIE_METRIC)
+    long = G.per_condition_f1(s2, chosen)
+    tests = G.welch_tests(long, reference=REFERENCE)
+    display(chosen.round(4))
+    display(long.groupby(["condition", "model"]).f1.agg(["mean", "std", "count"]).round(4))
+    display(tests.round(4))
+```
+
+```{python}
+#| label: stage2-plot
+if STAGE2 is not None:
+    fig, ax = G.plot_condition_f1(long, tests, PALETTE, title=TITLE,
+                                  legend_kw=LEGEND_KW, title_kw=st.title_kw)
+    fig.savefig(out / "test_f1_per_condition.png", bbox_inches="tight")
+```

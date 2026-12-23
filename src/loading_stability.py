@@ -107,6 +107,8 @@ __all__ = [
     "load_expression",
     "significant_sets",
     "size_matched_sets",
+    "size_matched_selection",
+    "intersection_null_test",
     "select_genes_permutation",
     "agreement_with_other_runs",
     "match_dimensions",
@@ -991,6 +993,107 @@ def size_matched_sets(
         g = sub[(sub["dim"] == d) & (sub["gene"].isin(genes))]
         out[int(d)] = set(g.nlargest(k, "abs_loading")["gene"]) if k > 0 else set()
     return out
+
+
+def size_matched_selection(
+    table: pd.DataFrame, pool_genes: set[str] | Sequence[str], target: int, *, alpha: float = 0.05
+) -> list[str]:
+    """Selection (c): significant genes, grown per dimension until the union reaches ``target``.
+
+    The permutation table is first restricted to ``pool_genes``, the genes the top-K rule could
+    have drawn from, so that (c) differs from the top-K rule only in the ranking statistic. The
+    per-dimension cut is raised one gene at a time until the union over dimensions reaches
+    ``target`` (the top-K rule's own set size for this model); dimensions share genes, so a flat
+    per-dimension cut undershoots. It stops early when no significant gene is left to add.
+    """
+    if not len(table):
+        return []
+    pool_genes = set(pool_genes)
+    t = table[table["gene"].isin(pool_genes)]
+    dims_s = sorted(t["dim"].unique())
+    best: set[str] = set()
+    for k in range(1, len(pool_genes) + 1):
+        sets_c = size_matched_sets(t, dict.fromkeys(dims_s, k), alpha=alpha)
+        union = set().union(*sets_c.values()) if sets_c else set()
+        if len(union) <= len(best):
+            break
+        best = union
+        if len(union) >= target:
+            break
+    return sorted(best)
+
+
+def _mean_intersection_by_k(sets: Sequence[set], ks: Sequence[int]) -> dict[int, float]:
+    """Mean ``|intersection|`` over all ``C(n, k)`` subsets of ``sets``, for each ``k``."""
+    from itertools import combinations
+
+    out = {}
+    for k in ks:
+        sizes = [len(set.intersection(*(sets[i] for i in c))) for c in combinations(range(len(sets)), k)]
+        out[k] = float(np.mean(sizes))
+    return out
+
+
+def intersection_null_test(
+    sets_per_seed: Mapping[int, Sequence[str]],
+    pool: Sequence[str],
+    *,
+    weights: Sequence[float] | None = None,
+    n_draws: int = 1000,
+    random_state: int = 0,
+) -> pd.DataFrame:
+    """Observed mean intersection size by ``k`` against a size-matched random null.
+
+    Each null draw replaces every seed's set by a random set of the same size from ``pool``,
+    without replacement, and recomputes the mean ``|intersection|`` over all ``C(n, k)`` subsets.
+    ``weights=None`` draws uniformly (null A). With ``weights`` (one per pool gene, e.g. the
+    per-gene expression variance) a gene is drawn with probability proportional to its weight
+    (null B), which keeps the null's preference for high-variance genes equal to the selection's.
+
+    Returns one row per ``k = 1..n`` with ``obs_mean``, ``obs_sd`` (over the subsets),
+    ``null_mean``, ``null_q025``, ``null_q975`` and ``p = (#null >= obs + 1) / (n_draws + 1)``.
+    """
+    from itertools import combinations
+
+    seeds = sorted(sets_per_seed)
+    sets = [set(map(str, sets_per_seed[s])) for s in seeds]
+    pool = np.asarray([str(g) for g in pool])
+    sizes = [min(len(s), len(pool)) for s in sets]
+    ks = list(range(1, len(sets) + 1))
+    p = None
+    if weights is not None:
+        w = np.asarray(weights, dtype=float)
+        if w.shape != pool.shape or np.any(w < 0) or w.sum() <= 0:
+            raise ValueError("weights must be non-negative, one per pool gene, and not all zero")
+        p = w / w.sum()
+
+    obs = _mean_intersection_by_k(sets, ks)
+    obs_sd = {
+        k: float(np.std([len(set.intersection(*(sets[i] for i in c))) for c in combinations(range(len(sets)), k)], ddof=1))
+        if len(list(combinations(range(len(sets)), k))) > 1
+        else 0.0
+        for k in ks
+    }
+    rng = np.random.default_rng(random_state)
+    null = np.empty((n_draws, len(ks)))
+    for b in range(n_draws):
+        drawn = [set(rng.choice(pool, size=n, replace=False, p=p)) for n in sizes]
+        m = _mean_intersection_by_k(drawn, ks)
+        null[b] = [m[k] for k in ks]
+    rows = []
+    for j, k in enumerate(ks):
+        rows.append(
+            {
+                "k": k,
+                "obs_mean": obs[k],
+                "obs_sd": obs_sd[k],
+                "null_mean": float(null[:, j].mean()),
+                "null_q025": float(np.quantile(null[:, j], 0.025)),
+                "null_q975": float(np.quantile(null[:, j], 0.975)),
+                "p": float((np.sum(null[:, j] >= obs[k]) + 1) / (n_draws + 1)),
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 def select_genes_permutation(

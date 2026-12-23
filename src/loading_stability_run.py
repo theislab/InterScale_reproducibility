@@ -41,7 +41,7 @@ from src.loading_stability import (
     recovery_numbers,
     significance_report,
     significant_sets,
-    size_matched_sets,
+    size_matched_selection,
 )
 
 __all__ = [
@@ -430,25 +430,9 @@ def run(
         #         overlap heavily whatever ranks them.
         #     The per-dimension cut is grown until the UNION reaches (a)'s own size for that
         #     seed, because dimensions share genes: a flat n_top per dimension undershoots.
-        matched = {}
-        for s in seeds_list:
-            t = tables[(comp, s)]
-            if not len(t):
-                matched[s] = []
-                continue
-            t = t[t["gene"].isin(pool_genes)]
-            dims_s = sorted(t["dim"].unique())
-            target = len(old[s])
-            best: set[str] = set()
-            for k in range(1, len(pool_genes) + 1):
-                sets_c = size_matched_sets(t, dict.fromkeys(dims_s, k), alpha=alpha)
-                union = set().union(*sets_c.values()) if sets_c else set()
-                if len(union) <= len(best):
-                    break  # no more significant genes to add
-                best = union
-                if len(union) >= target:
-                    break
-            matched[s] = sorted(best)
+        matched = {
+            s: size_matched_selection(tables[(comp, s)], pool_genes, len(old[s]), alpha=alpha) for s in seeds_list
+        }
         criteria[comp] = {"a_topk": old, "b_permutation": new, "c_size_matched": matched}
 
     recov_rows = []

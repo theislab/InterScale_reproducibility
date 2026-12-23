@@ -15,7 +15,7 @@ data:
     condition_key: condition
     sample_key: slide_fov
     window_key: sliding_window_square
-    layer_key: layer
+    layer_key: log1p_norm
 
   legnini23:
     cell_type_key: None
@@ -37,3 +37,10 @@ data:
     sample_key:
     window_key:
     layer_key:
+  vannan25:
+    cell_type_key: final_CT
+    condition_key: disease_status
+    sample_key: sample
+    patient_key: patient
+    window_key: sliding_window_assignment
+    layer_key: log1p

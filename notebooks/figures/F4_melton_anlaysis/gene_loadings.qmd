@@ -59,6 +59,8 @@ from src.decoder_stability import (
     local_global_split,
     parse_dim_names,
     plot_dim_top_genes_spatial,
+    plot_dims_spatial,
+    plot_moran_auc_selected,
 )
 from src.figure_style import INK_2  # the repo's neutral grey for figure furniture
 from src.gene_programs import contrast_terms, permutation_null, plot_term_bars, selection_universe, top_terms
@@ -91,25 +93,6 @@ MIN_FRAC = 0.2           # fraction of cells with expr > 0 a gene must reach to 
 ENFORCE_SPECIFICITY = True
 SPECIFICITY_MIN = 1.5
 CONDITION = "T1D"
-# Pathway enrichment of the genes one decoder selects and the other does not. The library, the
-# organism and the background define the analysis as much as the gene list does, so they are
-# named here. The background is the panel genes MIN_FRAC keeps -- the genes this ranking could
-# have returned -- so the enrichment, the null and the contrast all read the same set.
-GENE_SET_LIBRARY = "GO_Biological_Process_2025"
-ORGANISM = "human"
-N_TOP_TERMS = 6          # terms kept per decoder, by adjusted p-value
-MIN_TERM_GENES = 3       # panel genes a term must keep before it is testable at all
-N_PERMUTATIONS = 1000    # sd-weighted draws behind the permutation null
-PERM_SEED = 0
-FDR_CUTOFF = 0.05        # on the permutation FDR and on the contrast FDR
-# Which terms reach the panel: "enrichment" keeps the top N_TOP_TERMS per decoder, as the
-# hypergeometric test ranks them; "permutation" keeps those of them the sd-matched null also
-# calls enriched; "contrast" keeps those the direct local-vs-global test calls scale-specific.
-PANEL_TERMS = "permutation"
-# Upper limit for the BAR COLOUR only, never for the reported ratio. None is the full range,
-# which is what panel-restricted terms need: the 0.05 used before belonged to the genome-wide
-# run, where a term carried hundreds of genes and the ratio was tiny whatever the overlap.
-GENE_RATIO_CLIP = None
 
 N_TOP_DIMS = 5           # top local / top global dimensions highlighted in the Moran plots
 
@@ -274,6 +257,19 @@ plt.show()
 Pathway enrichment of the genes each decoder selects and the other does not. The shared genes
 are left out on purpose: they say nothing about which scale a program belongs to, and they are
 the majority of both sets.
+
+```{python}
+#| label: pathway-enrichment-settings
+GENE_SET_LIBRARY = "GO_Biological_Process_2025"
+ORGANISM = "human"
+N_TOP_TERMS = 6          # terms kept per decoder, by adjusted p-value
+MIN_TERM_GENES = 3       # panel genes a term must keep before it is testable at all
+N_PERMUTATIONS = 1000    # sd-weighted draws behind the permutation null
+PERM_SEED = 0
+FDR_CUTOFF = 0.05        # on the permutation FDR and on the contrast FDR
+PANEL_TERMS = "enrichment" # permutation, enrichment, contrast
+GENE_RATIO_CLIP = None
+```
 
 ```{python}
 #| label: gene-sets-split
@@ -489,6 +485,7 @@ isc.tl.moran_scale(
 
 ```{python}
 #| label: moran-auc-dims
+N_TOP_DIMS = 10
 isc.pl.moran_auc(
     emb,
     n_top=N_TOP_DIMS,
@@ -497,21 +494,48 @@ isc.pl.moran_auc(
     legend_kw=LEGEND_KW,
     save=out / f"moran_auc_dims_seed{SEED}.png",
 )
+
+# The dimensions the AUC plot highlights, with the local index that ranks them.
+auc_stats = emb.uns["moran_scale"]["stats"].set_index("feature")
+for which, dims in zip(("local", "global"), isc.pl.top_local_global(emb, n_top=N_TOP_DIMS)):
+    print(f"Top {which} dimensions, most {which} first:")
+    print(auc_stats.loc[dims, ["local_index"]].to_string(), end="\n\n")
 ```
 
 ```{python}
 #| label: moran-curves-dims
 kept = dim_names("local", dims_kept["local"]) + dim_names("global", dims_kept["global"])
+# The top local / top global among ALL dimensions, as in the AUC plot above, restricted to the kept ones.
+top_local, top_global = isc.pl.top_local_global(emb, n_top=N_TOP_DIMS)
+top_kept = [d for d in top_local + top_global if d in kept]
+print(f"{len(top_kept)} of the {2 * N_TOP_DIMS} top dimensions were kept: {top_kept}")
 isc.pl.moran_curves(
     emb,
-    genes=kept,       # the top local and top global of `features`
-    features=kept,      # ranked among the dimensions the cutoff kept, not among all of them
-    #n_top=N_TOP_DIMS,
+    genes=top_kept,
+    n_top=N_TOP_DIMS,  # no `features`: classes are ranked among all dimensions, so colours match the AUC plot
     colors=LOCAL_GLOBAL,
     title="Moran's I curves, dimensions kept at the cutoff",
     legend_kw=LEGEND_KW,
     save=out / f"moran_curves_dims_{STEM}.png",
 )
+```
+
+The AUC of every dimension in the gene loadings. A bar is coloured only when the dimension is
+among the top `N_TOP_DIMS` local or global of **all** dimensions, as in the AUC plot above.
+
+```{python}
+#| label: moran-auc-kept
+# Recomputed here: a later cell reuses the names `top_local` / `top_global` for a ranking within `kept`.
+top_local_all, top_global_all = isc.pl.top_local_global(emb, n_top=N_TOP_DIMS)  # over all dimensions
+fig = plot_moran_auc_selected(
+    emb.uns["moran_scale"]["stats"],
+    kept,
+    top_local=top_local_all,
+    top_global=top_global_all,
+    colors=LOCAL_GLOBAL,
+)
+fig.savefig(out / f"moran_auc_kept_{STEM}.png", bbox_inches="tight")
+plt.show()
 ```
 
 Get the local index for each embedding dimension. `local_index` is
@@ -526,6 +550,33 @@ for which in COMPONENTS:
     ranked = moran_df.loc[dim_names(which, dims_kept[which]), "local_index"].sort_values(ascending=False)
     print(f"{which} decoder, {len(ranked)} dims kept, most local first:")
     print(ranked.to_string(), "\n")
+```
+
+The top local and top global dimensions of the AUC plot, drawn on the example slide of each
+condition. The ranking comes from the `CONDITION` cells only; the ND slide shows the same
+dimensions for comparison.
+
+```{python}
+#| label: top-dims-spatial
+emb_all = dim_embedding_adata(adata, SEED)  # all conditions; `emb` holds the CONDITION cells only
+top_dims = dict(zip(COMPONENTS, isc.pl.top_local_global(emb, n_top=N_TOP_DIMS)))
+moran_stats = emb.uns["moran_scale"]["stats"]
+
+for sample in cfg.slides(DATA).values():
+    on_slide = emb_all.obs[data_cols["sample_key"]].astype(str) == str(sample)
+    condition = emb_all.obs.loc[on_slide, data_cols["condition_key"]].iloc[0]  # named as in the data
+    for which, dims in top_dims.items():
+        fig = plot_dims_spatial(
+            emb_all,
+            dims,
+            sample=sample,
+            sample_key=data_cols["sample_key"],
+            style=st,
+            stats=moran_stats,
+            title=f"Top {len(dims)} {which} dimensions, {condition} slide {sample}",
+        )
+        fig.savefig(out / f"top_{len(dims)}_{which}_{condition}_{sample}.png", bbox_inches="tight")
+        plt.show()
 ```
 
 ### Gene loading dimension
@@ -544,7 +595,7 @@ local should look grainier than one it calls global, and each gene panel carries
 between that gene and the dimension over the cells drawn.
 
 ```{python}
-SCALE, DIM = "global", 2
+SCALE, DIM = "local", 18
 ```
 
 ```{python}

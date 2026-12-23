@@ -1,0 +1,246 @@
+---
+title: "Leiden clustering of local and global dimensions"
+subtitle: "Legnini et al. 2023, all 17 samples"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    embed-resources: true
+    fig-format: png
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+jupyter: interscale
+---
+
+## Dependencies
+
+- the trained model `config_files/models.yml` names for `legnini23` (one sweep id, one seed)
+
+## Output
+
+- `cluster_coherence_local_vs_global.png`: NMI, ARI and AMI between the two clusterings,
+  mean and standard deviation across the 17 samples
+
+# Cluster coherence of the local and global embeddings
+
+The local and global embeddings are clustered separately. If the two scales saw the same
+structure, the two partitions would agree; the three metrics below say how far they do, and
+computing them inside each sample says whether that answer holds across sections or is carried
+by a few of them.
+
+## Imports
+
+```{python}
+#| label: setup
+import sys
+from pathlib import Path
+
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+
+HERE = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd().resolve()
+# Walk up to the repo root instead of writing it out, so the notebook runs from its own
+# folder or from the repo root.
+REPO = next(p for p in (HERE, *HERE.parents) if (p / "src" / "configs" / "repro_config.py").is_file())
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))  # the ROOT, never REPO/"src" -- src/wandb.py shadows real wandb
+
+import numpy as np
+import pandas as pd
+import scanpy as sc
+from sklearn.metrics import (
+    adjusted_mutual_info_score,
+    adjusted_rand_score,
+    normalized_mutual_info_score,
+)
+
+from src import load, load_sweep_models
+from src.figure_style import INK_2  # the repo's neutral grey for figure furniture
+```
+
+```{python}
+FIG_ID = "SF_X_legnini"
+DATA = "legnini23"
+TASK = "node_reg"  # cell-masking arm
+
+cfg = load(start=REPO)
+st = cfg.style             # applies figures/config.yml's rcParams: dpi, font, sizes, colors
+out = cfg.fig_dir(FIG_ID)  # figures/SF_X_legnini/
+data_cols = cfg.data(DATA)
+model_info = cfg.model(DATA)  # config_files/models.yml: the one checkpoint this figure is drawn from
+SEED = int(model_info["seed"])
+
+sample_key = data_cols["sample_key"]        # legnini23: `sample`, the 17 tissue sections
+condition_key = data_cols["condition_key"]  # `condition`: Ctrl, SHH
+```
+
+## Load the model and the data
+
+```{python}
+#| label: load
+sweep = load_sweep_models(DATA, TASK, model_info["wandb_id"], seeds=[SEED])
+adata = sweep.read_adata()
+adata, model = sweep.run_inference(adata, SEED, prefix=f"{SEED}")
+print(sweep)  # the h5ad and the run id these panels are drawn from
+```
+
+## Leiden clustering of the embeddings
+
+Each embedding is clustered on its own, so cluster 3 of the local embedding and cluster 3 of the
+global one are unrelated. Clustering runs once over all 17 samples; the coherence below then
+reads that one clustering inside each sample. The parameters are the ones
+`notebooks/figures/F3_legnini_analysis/gene_rank_analysis.qmd` uses, so the clusters scored here
+are the clusters that notebook draws.
+
+```{python}
+#| label: leiden
+
+extra_pylibs = str(cfg.path("extra_pylibs"))
+if extra_pylibs not in sys.path:
+    sys.path.append(extra_pylibs)  # igraph and leidenalg are not in the container image
+
+LEIDEN_RESOLUTION = {"local": 1.0, "global": 0.5}
+N_NEIGHBORS = {"local": 16, "global": 128}
+EMBEDDINGS = {"local": f"{SEED}_local_emb", "global": f"{SEED}_global_emb"}
+
+for which, rep in EMBEDDINGS.items():
+    sc.pp.neighbors(adata, use_rep=rep, n_neighbors=N_NEIGHBORS[which], key_added=f"nn_{which}")
+    sc.tl.leiden(
+        adata,
+        resolution=LEIDEN_RESOLUTION[which],
+        neighbors_key=f"nn_{which}",
+        key_added=f"leiden_{which}",
+        flavor="igraph",  # leidenalg is the deprecated flavour as of scanpy 1.10
+        n_iterations=2,
+        directed=False,
+        random_state=SEED,
+    )
+    print(f"{which}: {adata.obs[f'leiden_{which}'].cat.categories.size} clusters")
+```
+
+## Coherence per sample
+
+One row per sample. `NMI`, `ARI` and `AMI` score `leiden_local` against `leiden_global` on that
+sample's cells. Each `<metric> null` column repeats the score against a shuffle of the global
+labels: ARI and AMI correct for chance agreement and their nulls sit at zero, NMI does not and
+its null rises with the number of clusters, which is what keeps NMI from being read on its own.
+
+```{python}
+#| label: coherence
+NULL_SEED = 0  # analysis parameter: fixes the label shuffle behind the null columns
+
+METRICS = {
+    "NMI": normalized_mutual_info_score,
+    "ARI": adjusted_rand_score,
+    "AMI": adjusted_mutual_info_score,
+}
+
+rng = np.random.default_rng(NULL_SEED)
+rows = []
+for sample, sample_obs in adata.obs.groupby(sample_key, observed=True):
+    local = sample_obs["leiden_local"].to_numpy()
+    glob = sample_obs["leiden_global"].to_numpy()
+    shuffled = glob[rng.permutation(len(glob))]
+    row = {
+        "sample": str(sample),
+        # Each sample carries exactly one condition, so the first cell's value names the sample's.
+        "condition": str(sample_obs[condition_key].iloc[0]),
+        "n_cells": len(sample_obs),
+        "n_local": sample_obs["leiden_local"].nunique(),
+        "n_global": sample_obs["leiden_global"].nunique(),
+    }
+    for name, score in METRICS.items():
+        row[name] = score(local, glob)
+        row[f"{name} null"] = score(local, shuffled)
+    rows.append(row)
+
+coherence = pd.DataFrame(rows)
+print(coherence.round(3).to_string(index=False))
+
+summary = coherence[list(METRICS)].agg(["mean", "std", "min", "max"]).round(3)
+print("\nacross the", len(coherence), "samples:\n", summary.to_string())
+```
+
+## The figure
+
+```{python}
+#| label: coherence-figure
+JITTER = 0.12  # horizontal spread of the per-sample points, so overlapping values stay readable
+
+
+def plot_coherence(coherence, metrics, jitter=JITTER, seed=NULL_SEED):
+    """Mean and standard deviation of each metric across samples, over the per-sample values.
+
+    Parameters
+    ----------
+    coherence
+        One row per sample, with a column per metric and a ``"<metric> null"`` column beside it.
+    metrics
+        Metric names to draw, in order, each naming a column of ``coherence``.
+    jitter
+        Horizontal spread of the per-sample points.
+    seed
+        Fixes the jitter, so the panel is the same on every run.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        One bar per metric, its error bar the standard deviation across samples.
+    """
+    rng = np.random.default_rng(seed)
+    x = np.arange(len(metrics))
+    means = [coherence[m].mean() for m in metrics]
+    # ddof=1: these 17 samples stand for the sections the protocol could have produced.
+    sds = [coherence[m].std(ddof=1) for m in metrics]
+
+    # The categorical wheel, not a sequential map: the three metrics are different scales, not
+    # steps of one, and a gradient would invite reading them as a trend.
+    wheel = [mpl.colors.to_hex(c) for c in mpl.colormaps[st.palette("categorical")].colors]
+
+    fig, ax = plt.subplots(figsize=(7, 5))
+    ax.bar(
+        x,
+        means,
+        yerr=sds,
+        capsize=4,
+        width=0.6,
+        color=[wheel[i % len(wheel)] for i in range(len(metrics))],
+        zorder=2,
+    )
+    for i, metric in enumerate(metrics):
+        offsets = rng.uniform(-jitter, jitter, size=len(coherence))
+        ax.scatter(
+            x[i] + offsets,
+            coherence[metric],
+            s=8,
+            color=INK_2,
+            zorder=3,
+            label="per sample" if i == 0 else None,
+        )
+        ax.hlines(
+            coherence[f"{metric} null"].mean(),
+            x[i] - 0.3,
+            x[i] + 0.3,
+            color=INK_2,
+            linestyle="--",
+            zorder=4,
+            label="shuffled null" if i == 0 else None,
+        )
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(metrics)
+    ax.set_ylabel("agreement (local vs global)")
+    # All three are bounded at 1, so the full scale keeps a low score looking low. ARI and AMI
+    # can dip just below 0, which only their shuffled nulls do; the floor clips that.
+    ax.set_ylim(0, 1)
+    ax.set_title(f"Cluster coherence across {len(coherence)} samples", **st.title_kw)
+    ax.legend(**st.legend_kw)
+    return fig
+
+
+fig = plot_coherence(coherence, list(METRICS))
+fig.savefig(out / "cluster_coherence_local_vs_global.png", bbox_inches="tight")
+```

@@ -159,7 +159,7 @@ def plot_observed_vs_null(matrices, cmap, titles=("Observed", "Label-shuffled nu
     matrices : dict
         Output of :func:`label_null_matrices`.
     cmap : str or matplotlib.colors.Colormap
-        Divergent colormap, e.g. ``cfg.style.divergent_cmap``.
+        Divergent colormap. Pass ``cfg.style.attention_cmap``, the key every attention matrix reads.
 
     """
     import matplotlib.pyplot as plt

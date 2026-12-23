@@ -12,6 +12,7 @@ from src.graph_clas_figure import (
     p_to_label,
     per_condition_f1,
     plot_condition_f1,
+    plot_stage1_condition,
     select_arms,
     welch_tests,
 )
@@ -37,6 +38,15 @@ def _runs():
 def test_selection_uses_validation_not_test():
     chosen = select_arms(_runs())
     assert set(chosen.arm) == {"cand01"}  # best val, although baseline has the better test score
+
+
+def test_selection_breaks_ties_on_val_loss():
+    df = _runs()
+    df["val_f1_macro"] = 0.9  # every arm ties on F1
+    df["val_loss"] = np.where(df.arm == "baseline", 0.2, 0.1)
+    chosen = select_arms(df)
+    assert set(chosen.arm) == {"cand01"}  # lower val_loss, although baseline is listed first
+    assert select_arms(df.drop(columns="val_loss")).arm.tolist() == ["baseline"] * 3
 
 
 def test_class_columns_exclude_aggregates():
@@ -68,3 +78,9 @@ def test_plot_draws_bars_and_brackets():
     assert len(ax.patches) == 6  # 2 conditions x 3 models
     labels = [t.get_text() for t in ax.texts]
     assert len(labels) == 4  # 2 comparisons x 2 conditions
+
+
+def test_stage1_condition_plot_draws_one_box_per_model_and_condition():
+    fig, ax = plot_stage1_condition(_runs(), palette={"GCN": "#88C8B2", "PCATransformer": "#EE9B00", "InterScale": "#005F73"})
+    assert len(ax.patches) == 6  # 2 conditions x 3 models
+    assert [t.get_text() for t in ax.get_xticklabels()] == ["Control", "Disease"]

@@ -25,7 +25,8 @@ comparison      :func:`plot_membership`, :func:`intersection_by_k`,
                 :func:`plot_tail_prob_by_k`, :func:`overlap_matrix`,
                 :func:`local_global_split`
 dim vs. gene    :func:`dim_embedding_adata`, :func:`dim_names`, :func:`parse_dim_names`,
-                :func:`top_genes_per_dim`, :func:`plot_dim_gene_spatial`
+                :func:`top_genes_per_dim`, :func:`plot_dim_gene_spatial`,
+                :func:`plot_dim_top_genes_spatial`
 dim as anchor   :func:`normalize_dim`, :func:`plot_dim_var_by_distance`
 """
 
@@ -73,17 +74,26 @@ __all__ = [
     "parse_dim_names",
     "top_genes_per_dim",
     "plot_dim_gene_spatial",
+    "plot_dim_top_genes_spatial",
+    "plot_dims_spatial",
+    "plot_moran_auc_selected",
     "normalize_dim",
     "plot_dim_var_by_distance",
     "expected_intersection",
     "intersection_tail_probability",
     "GROUP_COLORS",
+    "DOT_COVERAGE",
     "SPLITS",
 ]
 
 # Matches figures/config.yml's local/global pair. Kept as a module constant because four
 # different plots below colour the same two groups and they must agree.
 GROUP_COLORS = {"local": "#EE9B00", "global": "#27828E"}
+
+# Fraction of a spatial panel covered by dots when `plot_dim_top_genes_spatial` is left to
+# choose the size. Calibrated on legnini23's slide4_B2-2 (1.8k cells on a 2.4 inch panel), where
+# it reproduces the size=6 those panels were read at.
+DOT_COVERAGE = 0.3
 
 # 'all' first so a per-gene csv leads with the number over every cell; the three real splits
 # follow so the test rows stay comparable to a sweep's `test_r2` / `test_pearson_corr`.
@@ -948,8 +958,13 @@ def top_genes_per_dim(df: pd.DataFrame, dim: int, n_top: int = 3) -> pd.Series:
     return s.iloc[:n_top]
 
 
-def _spatial_panel(ax, coords, values, *, cmap, center, pct, size, cbar):
-    """One spatial scatter, oriented like ``sq.pl.spatial_scatter(shape=None)``."""
+def _color_limits(values, *, center: bool, pct: float):
+    """``(vmin, vmax, order)`` for one panel: outliers clipped, strongest cells drawn last.
+
+    One copy of the rule, because :func:`_spatial_panel` and
+    :func:`plot_dim_top_genes_spatial` draw the same two quantities through different backends
+    and a panel pair is only comparable while both clip identically.
+    """
     v = np.asarray(values, dtype=float).ravel()
     finite = v[np.isfinite(v)]
     if finite.size == 0:
@@ -967,6 +982,13 @@ def _spatial_panel(ax, coords, values, *, cmap, center, pct, size, cbar):
         order = np.argsort(v, kind="stable")
     if not np.isfinite(vmax) or vmax <= vmin:
         vmax = vmin + 1e-9
+    return vmin, vmax, order
+
+
+def _spatial_panel(ax, coords, values, *, cmap, center, pct, size, cbar):
+    """One spatial scatter, oriented like ``sq.pl.spatial_scatter(shape=None)``."""
+    v = np.asarray(values, dtype=float).ravel()
+    vmin, vmax, order = _color_limits(v, center=center, pct=pct)
 
     sc = ax.scatter(
         coords[order, 0],
@@ -1179,6 +1201,447 @@ def plot_dim_gene_spatial(
     if save is not None:
         fig.savefig(save, bbox_inches="tight", dpi=300)
     return fig, pd.DataFrame(records)
+
+
+def plot_dim_top_genes_spatial(
+    adata,
+    dim: int,
+    genes,
+    *,
+    which: str = "local",
+    prefix: str | int = "",
+    emb_key: str | None = None,
+    n_genes: int = 3,
+    layer_key: str | None = None,
+    sample=None,
+    sample_key: str = "sample",
+    spatial_key: str = "spatial",
+    style=None,
+    dim_cmap=None,
+    gene_cmap=None,
+    pct: float = 99.0,
+    size: float | None = None,
+    panel_size: float = 2.4,
+    sort_by_value: bool = True,
+    frameon: bool = False,
+    title: str | None = None,
+    save=None,
+    **scatter_kwargs,
+):
+    """One embedding dimension on a slide, beside the same slide coloured by its top genes.
+
+    Draws a single row with :func:`squidpy.pl.spatial_scatter`: the leftmost panel colours every
+    cell by ``obsm[emb_key][:, dim]``, and each panel to its right colours the same cells by one
+    gene's expression. Use it to read a dimension against the genes the decoder writes through
+    it -- the panels share the cells and the layout, so a dimension that is smoother than its
+    genes is visible directly, and each gene panel also carries the Pearson r between that gene
+    and the dimension over the cells drawn.
+
+    This is the squidpy-drawn, single-dimension counterpart of :func:`plot_dim_gene_spatial`,
+    which stacks several dimensions as rows of its own matplotlib scatters. Pick this one when
+    the panel has to match the other squidpy figures in the paper; pick that one for a
+    multi-dimension overview.
+
+    Parameters
+    ----------
+    adata
+        Carries ``obsm[emb_key]``, ``obsm[spatial_key]`` and, when ``layer_key`` is given,
+        ``layers[layer_key]``.
+    dim
+        The latent dimension, **0-based** -- the same index :func:`collect_gene_sets` reports in
+        ``dims_used`` and :func:`dim_embedding_adata` writes into ``dim_{which}_{i}``.
+    genes
+        The genes to draw beside the dimension, in one of three forms:
+
+        * a ``DataFrame`` -- one seed's frame from :func:`collect_gene_sets` (gene x dim, signed
+          scores). Its ``n_genes`` strongest entries for this dimension are selected here, via
+          :func:`top_genes_per_dim`, and their loadings are printed on the panels.
+        * a ``Series`` -- gene to loading, e.g. ``top_genes_per_dim(df, dim, n)`` computed
+          earlier. Drawn in the order given, loadings printed.
+        * any sequence of gene names -- drawn in the order given, with no loadings to print.
+
+        A frame or a Series is what keeps this function from re-running the loading analysis:
+        pass the one you already have. ``n_genes`` applies **only** to the frame, because that
+        is the only form where the ranking happens here; an explicit Series or list is drawn in
+        full, so a list of twelve genes gives twelve panels.
+    which
+        ``"local"`` or ``"global"``. Picks the decoder, and with it the default ``emb_key``.
+    prefix
+        What :func:`run_seed_inference` prefixed the embeddings with, normally the seed:
+        ``obsm[f"{prefix}_{which}_emb"]``. The default ``""`` reproduces interscale's own
+        unprefixed key, ``"_local_emb"``.
+    emb_key
+        Names the ``obsm`` key outright, overriding ``prefix`` and ``which``. The panel title
+        still says ``which``.
+    layer_key
+        Layer holding the expression the gene panels draw, e.g. ``"log1p_norm"``. ``None`` uses
+        ``.X``. Pass the layer the loadings were fitted on, or the colours and the printed
+        loading describe different quantities.
+    sample
+        One slide, as a value of ``adata.obs[sample_key]``. The cells are subset to it and it is
+        handed to squidpy as ``library_id``, so an image-backed dataset lands on the right
+        slide. ``None`` draws every cell in ``adata``, which overlays all slides on one pair of
+        axes -- rarely what you want.
+    style
+        A :class:`~src.figure_style.FigureStyle` (``cfg.style``). Supplies the colormaps, so the
+        panel matches the rest of the figures: ``style.loadings_cmap`` for the dimension, the
+        same map the gene x dim loading heatmap uses, and ``style.continuous_cmap`` for the
+        genes. ``dim_cmap`` / ``gene_cmap`` override it.
+    pct
+        Percentile for the colour limits, as a guard against single-cell outliers flattening a
+        panel. The dimension is clipped symmetrically at ``[-p{pct}(|z|), +p{pct}(|z|)]`` so the
+        colour zero is the value zero; each gene at ``[0, p{pct}]``. Limits are computed over
+        the cells drawn, i.e. over the one slide.
+    panel_size
+        Height of one panel in inches. The width follows the slide's own aspect ratio, so the
+        row stays tight around a tissue that is not square.
+    size
+        Dot area in points squared. ``None`` fills ``DOT_COVERAGE`` of the panel with dots, so
+        the cells of a sparse slide and a dense one come out the same visual weight. This
+        replaces squidpy's own default, which is ``120000 / n_obs`` of the object handed to it
+        -- one slide here, so that rule gives dots far larger than the same dataset drawn
+        whole.
+    sort_by_value
+        Draw the strongest cells last, per panel, so they are not hidden under the weak ones.
+        Set False to keep ``adata``'s own cell order.
+    save
+        Path for the PNG. Written with ``bbox_inches="tight"`` and **no** ``dpi=``: the figure
+        config already set ``savefig.dpi``, and passing it here is how two panels of one figure
+        end up at different resolutions.
+    scatter_kwargs
+        Passed to :func:`squidpy.pl.spatial_scatter` for every panel, e.g. ``alpha``,
+        ``colorbar``, ``img=True`` for an image-backed slide.
+
+    Returns
+    -------
+    ``(fig, table)``, where ``table`` has one row per drawn gene with its loading (NaN when
+    ``genes`` was a plain list) and its correlation with the dimension over the cells drawn.
+    """
+    import squidpy as sq
+
+    which = str(which)
+    if which not in ("local", "global"):
+        raise ValueError(f"which must be 'local' or 'global', got {which!r}")
+
+    key = emb_key if emb_key is not None else f"{prefix}_{which}_emb"
+    if key not in adata.obsm:
+        raise KeyError(
+            f"{key!r} is not in adata.obsm, which has {sorted(adata.obsm)}. The embeddings are written as "
+            f"obsm[f'{{prefix}}_{which}_emb'], so pass the prefix the inference used -- the seed, normally -- "
+            "or name the key outright with emb_key."
+        )
+    Z = np.asarray(adata.obsm[key], dtype=float)
+    dim = int(dim)
+    if not 0 <= dim < Z.shape[1]:
+        raise IndexError(f"dim {dim} is out of range for obsm[{key!r}], which has {Z.shape[1]} dimensions")
+
+    # The three accepted forms of `genes`. Only the frame is ranked here; a Series or a list is
+    # a decision the caller already made, and silently cutting it to `n_genes` would hide that.
+    if isinstance(genes, pd.DataFrame):
+        top = top_genes_per_dim(genes, dim, n_genes)
+    elif isinstance(genes, pd.Series):
+        top = genes.astype(float)
+    else:
+        top = pd.Series(np.nan, index=pd.Index([str(g) for g in genes]), dtype=float)
+    if top.empty:
+        raise ValueError(f"no genes to draw for {which} dim {dim}")
+    missing = [g for g in top.index if g not in adata.var_names]
+    if missing:
+        raise KeyError(f"not in adata.var_names: {missing}")
+
+    if sample is None:
+        cells = np.ones(adata.n_obs, dtype=bool)
+    else:
+        if sample_key not in adata.obs:
+            raise KeyError(f"no obs column {sample_key!r}; adata.obs has {list(adata.obs.columns)}")
+        cells = (adata.obs[sample_key].astype(str) == str(sample)).to_numpy()
+        if not cells.any():
+            seen = sorted(adata.obs[sample_key].astype(str).unique())[:8]
+            raise ValueError(f"no cells with {sample_key} == {sample!r}; that column holds e.g. {seen}")
+
+    # One small object carrying both quantities squidpy colours by: the genes stay in `var`, the
+    # dimension goes into `obs`, because `color=` reads a var name or an obs column and nothing
+    # else. It is a copy, so `adata` is never touched.
+    dim_col = f"dim_{which}_{dim}"  # the name dim_embedding_adata gives the same quantity
+    sub = adata[cells, list(top.index)].copy()
+    sub.obs[dim_col] = Z[cells, dim]
+    z = sub.obs[dim_col].to_numpy(dtype=float)
+
+    X = sub.layers[layer_key] if layer_key is not None else sub.X
+    X = np.asarray(X.todense() if issparse(X) else X, dtype=float)
+
+    if dim_cmap is None:
+        # The loadings map, not the general divergent one: the dimension is read against the
+        # gene x dim loading heatmap built from it, and two divergent maps for the same signed
+        # quantity invite the reader to look for a difference that is not there. rcParams
+        # carries a continuous colormap (`image.cmap`) but no divergent entry, so without a
+        # FigureStyle this falls back to a literal.
+        dim_cmap = style.loadings_cmap if style is not None else "BrBG_r"
+    if gene_cmap is None:
+        gene_cmap = style.continuous_cmap if style is not None else plt.rcParams["image.cmap"]
+
+    # Panel width follows the SLIDE's own aspect ratio. squidpy draws spatial panels with an
+    # equal data aspect, so a square panel around a wide tissue is mostly whitespace and the
+    # colorbar ends up stranded far from the cells it labels.
+    span = np.ptp(np.asarray(sub.obsm[spatial_key], dtype=float)[:, :2], axis=0)
+    aspect = float(np.clip(span[0] / span[1], 0.35, 3.0)) if span[1] > 0 else 1.0
+    n_cols = 1 + len(top)
+    fig, axes = plt.subplots(
+        1,
+        n_cols,
+        # + room for one colorbar per panel, and for the panel titles and the suptitle above.
+        figsize=(n_cols * (panel_size * aspect + 0.6), panel_size + 0.9),
+        squeeze=False,
+        layout="constrained",
+    )
+    axes = axes[0]
+
+    if size is None:
+        # squidpy's own default is `120000 / n_obs` of the object it is handed, and this
+        # function hands it ONE slide. A 1.8k-cell slide out of a 44k-cell dataset therefore
+        # gets dots 25x the area the full object would, which is why an unset `size` comes out
+        # looking enormous. Size the dots off the panel instead: every cell gets the same share
+        # of the panel area whatever the slide holds, so two slides are comparable.
+        panel_pts2 = (panel_size * aspect * 72) * (panel_size * 72)
+        size = float(np.clip(DOT_COVERAGE * panel_pts2 / sub.n_obs, 1.0, 60.0))
+
+    common = {"shape": None, "img": False, "spatial_key": spatial_key, "size": size, "frameon": frameon}
+    if sample is not None:
+        # `sub` is already one slide; library_key/library_id additionally anchor an image-backed
+        # dataset to the right entry of uns[spatial_key]. The value comes out of obs rather than
+        # from `sample`, so an integer slide id is not compared against its own string spelling.
+        if not isinstance(sub.obs[sample_key].dtype, pd.CategoricalDtype):
+            sub.obs[sample_key] = sub.obs[sample_key].astype("category")
+        common["library_key"] = sample_key
+        common["library_id"] = sub.obs[sample_key].iloc[0]
+    common.update(scatter_kwargs)
+
+    vmin, vmax, order = _color_limits(z, center=True, pct=pct)
+    sq.pl.spatial_scatter(
+        sub[order] if sort_by_value else sub,
+        color=dim_col,
+        cmap=dim_cmap,
+        vmin=vmin,
+        vmax=vmax,
+        ax=axes[0],
+        fig=fig,
+        title=f"{which} dim {dim}",
+        **common,
+    )
+
+    records = []
+    for c, gene in enumerate(top.index):
+        x = X[:, c]
+        ok = np.isfinite(x) & np.isfinite(z)
+        r_pearson = (
+            float(np.corrcoef(x[ok], z[ok])[0, 1]) if ok.sum() > 2 and x[ok].std() > 0 and z[ok].std() > 0 else np.nan
+        )
+        score = float(top.iloc[c])
+        # Two independent numbers, NOT an expression: a middle dot between them reads as
+        # multiplication. `load` is absent when the caller passed bare gene names.
+        head = f"{gene}\nr {r_pearson:+.2f}"
+        if np.isfinite(score):
+            head = f"{gene}\nload {score:+.2f}  |  r {r_pearson:+.2f}"
+        vmin_g, vmax_g, order_g = _color_limits(x, center=False, pct=pct)
+        sq.pl.spatial_scatter(
+            sub[order_g] if sort_by_value else sub,
+            color=gene,
+            layer=layer_key,
+            cmap=gene_cmap,
+            vmin=vmin_g,
+            vmax=vmax_g,
+            ax=axes[c + 1],
+            fig=fig,
+            title=head,
+            **common,
+        )
+        records.append(
+            {
+                "which": which,
+                "dim": dim,
+                "rank": c + 1,
+                "gene": gene,
+                "loading": score,
+                "pearson_r": r_pearson,
+                "sample": sample,
+                "n_cells": int(sub.n_obs),
+            }
+        )
+
+    for ax in axes:
+        ax.set_xlabel("")
+        ax.set_ylabel("")
+        if not frameon:
+            ax.set_axis_off()
+
+    suptitle = title or (
+        f"{which} dim {dim} and its top {len(top)} genes" + (f" -- slide {sample}" if sample is not None else "")
+    )
+    fig.suptitle(suptitle)
+    if save is not None:
+        # No dpi= -- figures/config.yml already set savefig.dpi through FigureStyle.
+        fig.savefig(save, bbox_inches="tight")
+    return fig, pd.DataFrame(records)
+
+
+def plot_dims_spatial(
+    emb,
+    dims: Sequence[str],
+    *,
+    sample,
+    sample_key: str,
+    style=None,
+    stats: pd.DataFrame | None = None,
+    ncols: int = 5,
+    pct: float = 99.0,
+    size: float | None = None,
+    panel_size: float = 2.1,
+    title: str | None = None,
+):
+    """Several embedding dimensions on one slide, one panel each, in a grid.
+
+    Parameters
+    ----------
+    emb
+        The object :func:`dim_embedding_adata` builds: one column per dimension, named
+        ``dim_{which}_{i}``, and ``obsm["spatial"]``.
+    dims
+        Column names of ``emb`` to draw, in order, e.g. the output of
+        ``interscale.pl.top_local_global``.
+    sample
+        One slide, as a value of ``emb.obs[sample_key]``.
+    style
+        A :class:`~src.figure_style.FigureStyle`. Supplies ``loadings_cmap``, the map the
+        single-dimension panels of :func:`plot_dim_top_genes_spatial` use.
+    stats
+        ``emb.uns["moran_scale"]["stats"]``. When given, each panel title carries the
+        dimension's ``local_index``.
+    pct
+        Percentile for the symmetric colour limits, per panel, over the cells of this slide.
+    size
+        Dot area in points squared. ``None`` fills ``DOT_COVERAGE`` of each panel with dots.
+
+    Returns
+    -------
+    The figure.
+    """
+    dims = [str(d) for d in dims]
+    if not dims:
+        raise ValueError("no dimensions to draw")
+    missing = [d for d in dims if d not in emb.var_names]
+    if missing:
+        raise KeyError(f"not in emb.var_names: {missing}")
+    cells = (emb.obs[sample_key].astype(str) == str(sample)).to_numpy()
+    if not cells.any():
+        seen = sorted(emb.obs[sample_key].astype(str).unique())[:8]
+        raise ValueError(f"no cells with {sample_key} == {sample!r}; that column holds e.g. {seen}")
+
+    sub = emb[cells, dims]
+    X = sub.X.toarray() if issparse(sub.X) else np.asarray(sub.X, dtype=float)
+    coords = np.asarray(sub.obsm["spatial"], dtype=float)[:, :2]
+    local_index = None if stats is None else stats.set_index("feature")["local_index"]
+    cmap = style.loadings_cmap if style is not None else "BrBG_r"
+
+    # Panel width follows the slide's aspect ratio, as in plot_dim_top_genes_spatial.
+    span = np.ptp(coords, axis=0)
+    aspect = float(np.clip(span[0] / span[1], 0.35, 3.0)) if span[1] > 0 else 1.0
+    if size is None:
+        panel_pts2 = (panel_size * aspect * 72) * (panel_size * 72)
+        size = float(np.clip(DOT_COVERAGE * panel_pts2 / sub.n_obs, 1.0, 60.0))
+
+    ncols = min(ncols, len(dims))
+    nrows = int(np.ceil(len(dims) / ncols))
+    fig, axes = plt.subplots(
+        nrows,
+        ncols,
+        figsize=(ncols * (panel_size * aspect + 0.5), nrows * (panel_size + 0.4) + 0.4),
+        squeeze=False,
+        layout="constrained",
+    )
+    for ax, d, values in zip(axes.flat, dims, X.T):
+        _spatial_panel(ax, coords, values, cmap=cmap, center=True, pct=pct, size=size, cbar=True)
+        which, i = parse_dim_names([d])[0]
+        head = f"{which} dim {i}"
+        if local_index is not None and d in local_index.index:
+            head += f"\nlocal index {local_index[d]:+.3f}"
+        ax.set_title(head)
+    for ax in axes.flat[len(dims) :]:
+        ax.set_axis_off()
+    if title is not None:
+        fig.suptitle(title)
+    return fig
+
+
+def plot_moran_auc_selected(
+    stats: pd.DataFrame,
+    dims: Sequence[str],
+    *,
+    top_local: Sequence[str],
+    top_global: Sequence[str],
+    colors: Mapping[str, str],
+    other_color: str | None = None,
+    title: str | None = "AUC of Moran's I curves",
+):
+    """Moran AUC bars for a chosen set of dimensions, coloured by a ranking made elsewhere.
+
+    ``interscale.pl.moran_auc(features=...)`` ranks the local index *within* the features it
+    shows. This plot instead takes ``top_local`` / ``top_global`` as given -- e.g. ranked over
+    all dimensions -- so a dimension is coloured here exactly when it is coloured in the
+    all-dimension AUC plot. Every other bar is grey.
+
+    Parameters
+    ----------
+    stats
+        ``emb.uns["moran_scale"]["stats"]``, with ``feature`` and ``auc`` columns.
+    dims
+        The bars, as ``dim_{which}_{i}`` names. Sorted by AUC, highest first.
+    top_local, top_global
+        The dimensions to colour as local / global.
+    colors
+        ``{"local": ..., "global": ...}``, e.g. ``style.palette("interscale")``.
+    other_color
+        Colour of the remaining bars. ``None`` uses the repo's light grey, ``GRID``.
+
+    Returns
+    -------
+    The figure. Each tick reads ``i`` with the decoder as subscript: ``48_G`` is dimension 48
+    of the global decoder.
+    """
+    from matplotlib.lines import Line2D
+
+    from src.figure_style import GRID
+
+    other_color = GRID if other_color is None else other_color
+    auc = stats.set_index("feature").loc[[str(d) for d in dims], "auc"].sort_values(ascending=False)
+    top_local, top_global = set(top_local), set(top_global)
+    bar_colors = [
+        colors["local"] if d in top_local else colors["global"] if d in top_global else other_color
+        for d in auc.index
+    ]
+    labels = [f"${i}_{{\\mathrm{{{which[0].upper()}}}}}$" for which, i in parse_dim_names(auc.index)]
+
+    n = len(auc)
+    fig, ax = plt.subplots(figsize=(min(max(3.0, 0.28 * n + 1.2), 14.0), 3.0), layout="constrained")
+    x = np.arange(n)
+    ax.bar(x, auc.to_numpy(), color=bar_colors, width=0.85, linewidth=0)
+    ax.set_xticks(x, labels, rotation=90 if n > 20 else 0)
+    ax.set_xlim(-0.6, n - 0.4)
+    ax.set_xlabel("Embedding dimensions")
+    ax.set_ylabel("AUC")
+    ax.spines[["top", "right"]].set_visible(False)
+    if title is not None:
+        ax.set_title(title)
+    # The legend is the class names in their own colour, no swatches.
+    ax.legend(
+        handles=[Line2D([], [], color=colors[k], label=k.capitalize()) for k in ("local", "global")],
+        loc="upper right",
+        frameon=False,
+        handlelength=0,
+        handletextpad=0,
+        labelcolor="linecolor",
+        prop={"weight": "bold"},
+    )
+    return fig
 
 
 # ------------------------------------------------------------------------------------------

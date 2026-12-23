@@ -18,8 +18,8 @@ models:
     seed: 40
 
   legnini23:
-    wandb_id: <wandb_id>
-    seed: <seed>
+    wandb_id: txiad640
+    seed: 43
 
   chen22:
     wandb_id: <wandb_id>

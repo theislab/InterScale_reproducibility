@@ -1,130 +1,158 @@
 plot_configs:
-  general:
-    dpi: 75
-    dpi_save: 300
-    legend_fontsize: 12
-    legend_fontweight: bold
-    title_fontsize: 14
-    title_fontweight: bold
-    font_family: "Arial"
-    label_fontsize: 5
-    # Frame, ticks and axis labels. Overrides the greys in src/figure_style.py.
-    axis_color: black
-    cmap: viridis
-  embeddings_plots:
-    alpha: 0.75
-    frameon: false
-    add_outline: true
-    layer: log_norm
-    legend_fontsize: 12
-    outline_color: [black, white]
-    outline_width: [.2, .025]
-    ncols: 1
-    vmax: 'p98'
-    cmap: viridis
-    na_color: white
-    na_in_legend: false
-  continuous_plots:
-    layer: log_norm
-    var_group_rotation: 90
-    cmap: viridis
-  rank_genes_plots:
-    values_to_plot: logfoldchanges
-    vmin: -5
-    vmax: 5
-    var_group_rotation: 90
-    min_logfoldchange: 2
-    cmap: bwr
+    general:
+        dpi: 75
+        dpi_save: 300
+        legend_fontsize: 12
+        legend_fontweight: bold
+        title_fontsize: 14
+        title_fontweight: bold
+        font_family: "Arial"
+        label_fontsize: 5
+        # Frame, ticks and axis labels. Overrides the greys in src/figure_style.py.
+        axis_color: black
+        cmap: viridis
+    embeddings_plots:
+        alpha: 0.75
+        frameon: false
+        add_outline: true
+        layer: log_norm
+        legend_fontsize: 12
+        outline_color: [black, white]
+        outline_width: [.2, .025]
+        ncols: 1
+        vmax: "p98"
+        cmap: viridis
+        na_color: white
+        na_in_legend: false
+    continuous_plots:
+        layer: log_norm
+        var_group_rotation: 90
+        cmap: viridis
+    rank_genes_plots:
+        values_to_plot: logfoldchanges
+        vmin: -5
+        vmax: 5
+        var_group_rotation: 90
+        min_logfoldchange: 2
+        cmap: bwr
 palettes:
-  continuous: viridis
-  divergent: bwr
-  divergent_muted: coolwarm
-  interscale:
-    global: "#27828E"
-    local: "#EE9B00"
-  legnini23: #to change
-    Immune Cell: "#4363d8"
-    Epithelial Cell: "#e6194B"
-    Stromal Cell: "#25e907"
-    ring_1: "#EE9B00" # furthest from SHH source
-    ring_2: "#AE2012"
-    ring_3: "#88C8B2"
-    ring_4: "#005F73" # closest to SHH source
-    condition:
-        Ctrl: "#005F73"
-        SHH: "#EE9B00" # closest to SHH source
-    genes: # dorsoventral genes (gene_sets.legnini23.dorsoventral), Fig. 3C
-      SHH: "#e377c2"
-      NKX2.2: "#2ca02c"
-      NKX6.1: "#d62728"
-      PAX6: "#8c564b"
-      OLIG2: "#9467bd"
-      IRX3: "#ff7f0e"
-      DBX2: "#1f77b4"
-  melton25: #to change
-    Acinar: "#028E95"
-    Alpha: "#f56d18"
-    Beta: "#ff0000"
-    Ductal: "#25e907"
-    Endocrine: "#9c0101"
-    Endothelial: "#ea7b95"
-    Fibroblasts: "#f5d276"
-    Immune: "#999999"
-    Mast: "#0b559f"
-    Chemotherapy + Radiotherapy: "#5fa8d3"
-    Chemotherapy + Radiotherapy + Immunotherapy: "#bad6eb"
-    Other: "#ff7f00"
-    Unknown: "#BBBBBB"
-  damond19:
-    B: "#4363d8"           # B cells - blue
-    Tc: "#9A4EAE"          # Cytotoxic T cells - purple
-    Th: "#5B9BD5"          # Helper T cells - light blue
-    acinar: "#028E95"      # Acinar cells - teal
-    alpha: "#f56d18"       # Alpha cells - orange
-    beta: "#ff0000"        # Beta cells - red
-    delta: "#8B4789"       # Delta cells - dark purple
-    ductal: "#25e907"      # Ductal cells - green
-    endothelial: "#ea7b95" # Endothelial cells - pink
-    gamma: "#FFD700"       # Gamma/PP cells - gold
-    macrophage: "#8B4513"  # Macrophages - brown
-    naiveTc: "#ADD8E6"     # Naive T cells - light blue
-    neutrophil: "#708090"  # Neutrophils - slate gray
-    otherimmune: "#999999" # Other immune - gray
-    stromal: "#D2B48C"     # Stromal cells - tan
-    unknown: "#CCCCCC"     # Unknown - light gray
-  chen22:
-    Layer 1: "#B56576"
-    Layer 2: "#6D597A"
-    Layer 3: "#E56B6F"
-    Layer 4: "#355171"
-    Layer 5: "#E9AD8B"
-    Layer 6: "#2B9D90"
-    White Matter: "#D1D1D1"
-  Condition_pancreas: #to change
-    ND: "#F5811F"
-    T1D: "#86A33C"
-  Models:
-    GCN: "#88C8B2"
-    PCATransformer: "#EE9B00"
-    InterScale: "#005F73"
-    DualInterScale: "#005F73"
+    continuous: viridis
+    divergent: bwr
+    # Unordered categories with no fixed meaning: leiden clusters, and anything else whose labels
+    # are arbitrary ids. Sampled by index, so it must be a qualitative colormap -- `sequential(n)`
+    # is the wrong helper here, because it makes cluster 3 and cluster 4 look related.
+    categorical: tab20
+    # Second qualitative map, for a panel that already uses `categorical` for something else:
+    # leiden clusters in one column and samples in the next must not share a colour wheel.
+    categorical_alt: tab20b
+    divergent_muted: coolwarm
+    # Every attention / net-flow matrix: the label-permutation panels and the GEX-shuffling grids.
+    # Its own key rather than `divergent`, because that one is bwr and drives the sliding-window
+    # and coverage panels. Change this line and every attention matrix follows.
+    divergent_attention: coolwarm
+    # Gene x dim loading heatmaps (Fig. 3E). Its own key rather than `divergent`, because that
+    # one is bwr and drives the sliding-window and coverage panels in scripts/.
+    divergent_loadings: BrBG_r
+    interscale:
+        global: "#27828E"
+        local: "#EE9B00"
+    # Whether a gene was selected by the local decoder, the global decoder, both or neither
+    # (SF_X_emb_sweep_stability). local and global match `interscale`.
+    selection_status:
+        local: "#EE9B00"
+        global: "#27828E"
+        both: "#52514e"
+        none: "#E0E0E0"
+    legnini23: #to change
+        Immune Cell: "#4363d8"
+        Epithelial Cell: "#e6194B"
+        Stromal Cell: "#25e907"
+        ring_1: "#EE9B00" # furthest from SHH source
+        ring_2: "#AE2012"
+        ring_3: "#88C8B2"
+        ring_4: "#005F73" # closest to SHH source
+        condition:
+            Ctrl: "#005F73"
+            SHH: "#EE9B00" # closest to SHH source
+        genes: # dorsoventral genes (gene_sets.legnini23.dorsoventral), Fig. 3C
+            SHH: "#e377c2"
+            NKX2.2: "#2ca02c"
+            NKX6.1: "#d62728"
+            PAX6: "#8c564b"
+            OLIG2: "#9467bd"
+            IRX3: "#ff7f0e"
+            DBX2: "#1f77b4"
+    melton25: #to change
+        Acinar: "#028E95"
+        Alpha: "#f56d18"
+        Beta: "#ff0000"
+        Ductal: "#25e907"
+        Endocrine: "#9c0101"
+        Endothelial: "#ea7b95"
+        Fibroblasts: "#f5d276"
+        Immune: "#999999"
+        Mast: "#0b559f"
+        Chemotherapy + Radiotherapy: "#5fa8d3"
+        Chemotherapy + Radiotherapy + Immunotherapy: "#bad6eb"
+        Other: "#ff7f00"
+        Unknown: "#BBBBBB"
+        condition:
+            ND: "#F5811F"
+            T1D: "#86A33C" # closest to SHH source
+    damond19:
+        B: "#4363d8" # B cells - blue
+        Tc: "#9A4EAE" # Cytotoxic T cells - purple
+        Th: "#5B9BD5" # Helper T cells - light blue
+        acinar: "#028E95" # Acinar cells - teal
+        alpha: "#f56d18" # Alpha cells - orange
+        beta: "#ff0000" # Beta cells - red
+        delta: "#8B4789" # Delta cells - dark purple
+        ductal: "#25e907" # Ductal cells - green
+        endothelial: "#ea7b95" # Endothelial cells - pink
+        gamma: "#FFD700" # Gamma/PP cells - gold
+        macrophage: "#8B4513" # Macrophages - brown
+        naiveTc: "#ADD8E6" # Naive T cells - light blue
+        neutrophil: "#708090" # Neutrophils - slate gray
+        otherimmune: "#999999" # Other immune - gray
+        stromal: "#D2B48C" # Stromal cells - tan
+        unknown: "#CCCCCC" # Unknown - light gray
+    chen22:
+        Layer 1: "#B56576"
+        Layer 2: "#6D597A"
+        Layer 3: "#E56B6F"
+        Layer 4: "#355171"
+        Layer 5: "#E9AD8B"
+        Layer 6: "#2B9D90"
+        White Matter: "#D1D1D1"
+    gabitto24: # SEA-AD classes (obs `seaad_class`)
+        "Neuronal: Glutamatergic": "#005F73"
+        "Neuronal: GABAergic": "#EE9B00"
+        "Non-neuronal and Non-neural": "#BBBBBB"
+    Condition_pancreas: #to change
+        ND: "#F5811F"
+        T1D: "#86A33C"
+    Models:
+        GCN: "#88C8B2"
+        PCATransformer: "#EE9B00"
+        InterScale: "#005F73"
+        DualInterScale: "#005F73"
 slide_examples: # example slides/fov we use in the publication
-  # Keys are the registry's dataset names (interscale/config_files/registry.yaml).
-  # `Melton_Jimenez` is kept as an alias for melton25 because ~15 existing scripts index this
-  # block by that spelling; src/configs/repro_config.py normalises both onto `melton25`.
-  legnini23:
-    Ctrl: "slide4_A2-3"
-    SSH: "slide4_B2-2"
-  melton25:
-    Ctrl: "1_12"
-    T1D: "1_10"
+    # Keys are the registry's dataset names (interscale/config_files/registry.yaml).
+    # `Melton_Jimenez` is kept as an alias for melton25 because ~15 existing scripts index this
+    # block by that spelling; src/configs/repro_config.py normalises both onto `melton25`.
+    legnini23:
+        Ctrl: "slide4_A2-3"
+        SSH: "slide4_B2-2"
+    melton25:
+        Ctrl: "1_12"
+        T1D: "1_10"
 gene_sets: # gene sets used in the publication; lists keep their order
-  legnini23:
-    dorsoventral: # SHH-induced dorsoventral patterning, ordered ventral -> dorsal (Fig. 3B)
-      - SHH
-      - NKX2.2
-      - NKX6.1
-      - PAX6
-      - OLIG2
-      - IRX3
-      - DBX2
+    legnini23:
+        dorsoventral: # SHH-induced dorsoventral patterning, ordered ventral -> dorsal (Fig. 3B)
+            - SHH
+            - NKX2.2
+            - NKX6.1
+            - PAX6
+            - OLIG2
+            - IRX3
+            - DBX2

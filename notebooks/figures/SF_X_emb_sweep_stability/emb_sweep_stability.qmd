@@ -1,0 +1,454 @@
+---
+title: "Embedding-dimension sweep and gene-loading stability"
+subtitle: "Legnini et al. 2023 and Melton et al. 2025, cell-masking models"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    embed-resources: true
+    fig-format: png
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+jupyter: interscale
+---
+
+## Purpose
+
+This notebook answers reviewer points R1.5 and R2.4:
+
+- **A. Embedding-dimension sweep (R1.5).** Does the embedding width E change the local/global
+  interpretation?
+- **B. Gene-loading stability (R2.4).** Are the local and global gene assignments stable across
+  seeds, also against a null that controls for expression variance?
+
+## Dependencies
+
+- the trained models of sweep `emb_sweep` in `config_files/sweeps.yml`: four widths per
+  dataset, five seeds each. E* is the manuscript model (`config_files/models.yml`).
+- `extract_emb_sweep.py`, run once per model by `extract_emb_sweep.sbatch`. It writes the
+  per-model arrays under `<results_root>/analysis/emb_sweep/`. This notebook only reads them.
+
+## Output
+
+All files go to `figures/SF_X_emb_sweep_stability/`.
+
+- Tables, one CSV each: `emb_sweep_performance.csv` (A1), `emb_sweep_genes.csv` (A2),
+  `emb_sweep_moran.csv` and `emb_sweep_moran_test.csv` (A3), `emb_sweep_named_genes.csv` (A4),
+  `loading_stability_counts.csv` (B1), `loading_consensus_genes.csv` (B2),
+  `loading_scale_switch.csv` (B3).
+- Plots, one PNG per dataset: performance vs E, Jaccard with E*, Moran's I local index per E,
+  named-gene status, intersection size vs number of seeds, genes per number of seeds.
+- `settings.json`: the settings block below.
+
+## Setup
+
+```{python}
+#| label: setup
+import sys
+from pathlib import Path
+
+FIG_ID = "SF_X_emb_sweep_stability"
+
+# `__file__` exists in the py:percent twin but not in the notebook, so resolve both ways.
+HERE = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd().resolve()
+REPO = HERE.parents[2]                      # notebooks/figures/<FIG_ID>/ -> repo root
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))           # the ROOT, never REPO/"src"
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import json
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from src import load
+from src.figure_style import INK_2
+
+import emb_sweep_tables as T
+from extract_emb_sweep import (
+    ALPHA, K_SPLIT, KS, MIN_FRAC, N_PERMUTATIONS, N_TOP, RANK_BY, SETTINGS, SPECIFICITY_MIN,
+)
+
+cfg = load(start=HERE)
+st = cfg.style                              # FigureStyle, rcParams already applied
+out = cfg.fig_dir(FIG_ID)                   # -> figures/SF_X_emb_sweep_stability/
+
+# Analysis parameters. They define the analysis, so they live here and not in a config file.
+DATASETS = ("legnini23", "melton25")
+ES = (16, 32, 64, 128)
+SEEDS = (40, 41, 42, 43, 44)
+E_STAR = {"legnini23": 16, "melton25": 64}  # the manuscript models
+# Gene selection used throughout: significant genes of the permutation test (FDR < ALPHA per
+# dimension), restricted to the top-K pool and cut to the top-K rule's set size by |loading|.
+# Switch to "a_topk" for the manuscript's top-K rule itself.
+SELECTION = "c_size_matched"
+N_NULL_DRAWS = 1000
+NAMED_GENES = {
+    "legnini23": ["DBX1", "NKX6-1", "PTCH1", "GLI2", "NEUROG2", "HHIP", "JUNB", "FOS", "TUBB3", "CUX2"],
+    "melton25": ["INS", "TYK2", "CD74", "REG1A", "IFNGR1", "IL6ST", "HLA-DQB1"],
+}
+LABEL = {"legnini23": "Legnini et al., 2023", "melton25": "Melton et al., 2025"}
+COMPONENTS = ("local", "global")
+COLORS = st.palette("interscale")           # {'local': ..., 'global': ...}
+STATUS = st.palette("selection_status")     # local / global / both / none
+# Legends sit outside the axes so they never cover data.
+LEGEND_KW = {**st.legend_kw, "loc": "center left", "bbox_to_anchor": (1.0, 0.5)}
+```
+
+## Settings
+
+```{python}
+#| label: settings
+settings = {
+    "datasets": {ds: LABEL[ds] for ds in DATASETS},
+    "E_values": list(ES),
+    "E_star": E_STAR,
+    "seeds": list(SEEDS),
+    "fixed": "every hyperparameter except model.n_embed is copied from the E* sweep "
+    "(radius, layers, heads, loss, learning rate, schedule, masking)",
+    "sweep_ids": {ds: cfg.sweep(ds, "emb_sweep") for ds in DATASETS},
+    "masking": "cell masking (task node_reg)",
+    "loading_standardization": "S_gk = W_gk * sd(z_k) / sd(x_g); local loadings use the local "
+    "embedding (local_latent_key='_local_emb'), global loadings the global embedding",
+    "dimension_selection": {
+        "rule": "calculate_dim_importance, mode='full', use_ratio=True",
+        "cumulative_cutoff": {ds: SETTINGS[ds]["cumulative_cutoff"] for ds in DATASETS},
+    },
+    "top_k_rule": {
+        "n_top_per_dim": N_TOP,
+        "rank_by": RANK_BY + " (|loading| x expression sd)",
+        "min_frac": MIN_FRAC,
+        "specificity_min": SPECIFICITY_MIN,
+    },
+    "gene_selection_used": {
+        "name": SELECTION,
+        "rule": "permutation test of each (gene, selected dimension) pair, B="
+        f"{N_PERMUTATIONS}, marginal statistic, BH-FDR per dimension at {ALPHA}; significant "
+        "genes within the min_frac pool, cut by |loading| until the union reaches the top-K "
+        "rule's set size",
+        "differs_from_manuscript": "the manuscript ranks by |loading| x sd without a "
+        "significance filter; this rule keeps only genes whose association with the "
+        "dimension survives a cell-permutation null",
+    },
+    "moran": {"ks": list(KS), "k_split": K_SPLIT, "graph": "knn", "per_library": True,
+              "cells": {ds: SETTINGS[ds]["condition"] for ds in DATASETS}},
+    "nulls": {
+        "A": "size-matched sets drawn uniformly from the gene pool",
+        "B": "size-matched sets drawn with probability proportional to expression variance",
+        "n_draws": N_NULL_DRAWS,
+        "p": "(# null >= observed + 1) / (n_draws + 1)",
+    },
+    "r_local_global": "mean |Pearson r| over all (local dimension, global dimension) pairs, "
+    "validation cells, best checkpoint",
+}
+(out / "settings.json").write_text(json.dumps(settings, indent=2))
+print(json.dumps(settings, indent=2))
+```
+
+## Load
+
+```{python}
+#| label: load
+root = Path(cfg.results_root()) / "analysis" / "emb_sweep"
+models, missing = T.load_models(root, DATASETS, ES, SEEDS)
+print(f"{len(models)} of {len(DATASETS) * len(ES) * len(SEEDS)} models extracted")
+if len(missing):
+    print("not extracted yet:")
+    print(missing.groupby(["dataset", "E"])["seed"].apply(list).to_string())
+```
+
+# A. Embedding-dimension sweep
+
+## A1. Performance vs E
+
+```{python}
+#| label: a1
+a1 = T.table_a1(models)
+a1.to_csv(out / "emb_sweep_performance.csv", index=False)
+a1_summary = a1.groupby(["dataset", "E"]).agg(
+    n_seeds=("seed", "size"),
+    val_loss_mean=("val_loss", "mean"), val_loss_sd=("val_loss", "std"),
+    val_local_loss_mean=("val_local_loss", "mean"), val_global_loss_mean=("val_global_loss", "mean"),
+    val_cosine_mean=("val_cosine_similarity", "mean"), val_masked_r2_mean=("val_masked_r2", "mean"),
+    r_local_global_mean=("mean_abs_r_local_global_val", "mean"),
+).reset_index()
+a1_summary
+```
+
+```{python}
+#| label: a1-plot
+def plot_performance(a1, ds):
+    g = a1[a1.dataset == ds].groupby("E")["val_loss"].agg(["mean", "std"]).reset_index()
+    fig, ax = plt.subplots(figsize=(3.6, 3))
+    ax.errorbar(g["E"], g["mean"], yerr=g["std"], marker="o", capsize=3, color=INK_2)
+    ax.axvline(E_STAR[ds], color=INK_2, linestyle="--", linewidth=1, label=f"E* = {E_STAR[ds]}")
+    ax.set_xscale("log", base=2)
+    ax.set_xticks(ES, [str(e) for e in ES])
+    ax.set_xlabel("embedding dimension E")
+    ax.set_ylabel("validation loss (mean ± SD)")
+    ax.set_title(LABEL[ds], **st.title_kw)
+    ax.legend(**LEGEND_KW)
+    return fig
+
+for ds in DATASETS:
+    fig = plot_performance(a1, ds)
+    fig.savefig(out / f"emb_sweep_performance_{ds}.png", bbox_inches="tight")
+    plt.show()
+```
+
+## A2. Gene-set agreement with E*
+
+```{python}
+#| label: a2
+a2 = T.table_a2(models, E_STAR, SELECTION, n_draws=N_NULL_DRAWS)
+a2.to_csv(out / "emb_sweep_genes.csv", index=False)
+a2_summary = a2.groupby(["dataset", "E", "component"]).agg(
+    jaccard_mean=("jaccard_with_Estar", "mean"), jaccard_sd=("jaccard_with_Estar", "std"),
+    null_mean=("jaccard_null_mean", "mean"), n_genes_mean=("n_genes_selected", "mean"),
+    n_dims_mean=("n_dims_selected", "mean"),
+).reset_index()
+a2_summary
+```
+
+```{python}
+#| label: a2-plot
+def plot_jaccard(a2, ds):
+    fig, ax = plt.subplots(figsize=(3.6, 3))
+    for comp in COMPONENTS:
+        g = a2[(a2.dataset == ds) & (a2.component == comp)].groupby("E")
+        obs, null = g["jaccard_with_Estar"].agg(["mean", "std"]), g["jaccard_null_mean"].mean()
+        ax.errorbar(obs.index, obs["mean"], yerr=obs["std"], marker="o", capsize=3, color=COLORS[comp], label=comp)
+        ax.plot(null.index, null.values, linestyle="--", color=COLORS[comp], label=f"{comp}, null")
+    ax.set_xscale("log", base=2)
+    ax.set_xticks(ES, [str(e) for e in ES])
+    ax.set_ylim(0, 1.05)
+    ax.set_xlabel("embedding dimension E")
+    ax.set_ylabel(f"Jaccard with E* = {E_STAR[ds]} (same seed)")
+    ax.set_title(LABEL[ds], **st.title_kw)
+    ax.legend(**LEGEND_KW)
+    return fig
+
+for ds in DATASETS:
+    fig = plot_jaccard(a2, ds)
+    fig.savefig(out / f"emb_sweep_jaccard_{ds}.png", bbox_inches="tight")
+    plt.show()
+```
+
+## A3. Moran's I local index of the selected dimensions
+
+```{python}
+#| label: a3
+a3 = T.table_a3(models)
+a3.to_csv(out / "emb_sweep_moran.csv", index=False)
+a3_test = T.test_a3(a3)
+a3_test.to_csv(out / "emb_sweep_moran_test.csv", index=False)
+a3_test
+```
+
+```{python}
+#| label: a3-plot
+def plot_moran(a3, ds):
+    fig, ax = plt.subplots(figsize=(4.2, 3))
+    width = 0.35
+    for j, comp in enumerate(COMPONENTS):
+        data = [a3[(a3.dataset == ds) & (a3.E == E) & (a3.component == comp)]["local_index"].to_numpy() for E in ES]
+        pos = np.arange(len(ES)) + (j - 0.5) * width
+        bp = ax.boxplot(data, positions=pos, widths=width * 0.9, patch_artist=True, showfliers=False)
+        for box in bp["boxes"]:
+            box.set(facecolor=COLORS[comp], alpha=0.6, edgecolor=INK_2)
+        for med in bp["medians"]:
+            med.set(color=INK_2)
+        for p, d in zip(pos, data):
+            ax.scatter(np.full(len(d), p), d, s=6, color=COLORS[comp], zorder=3)
+        ax.plot([], [], color=COLORS[comp], linewidth=6, alpha=0.6, label=f"{comp} dims")
+    ax.axhline(0, color=INK_2, linewidth=0.8, linestyle=":")
+    ax.set_xticks(np.arange(len(ES)), [f"{E}*" if E == E_STAR[ds] else str(E) for E in ES])
+    ax.set_xlabel("embedding dimension E (* = E*)")
+    ax.set_ylabel("Moran's I local index")
+    ax.set_title(LABEL[ds], **st.title_kw)
+    ax.legend(**LEGEND_KW)
+    return fig
+
+for ds in DATASETS:
+    fig = plot_moran(a3, ds)
+    fig.savefig(out / f"emb_sweep_moran_{ds}.png", bbox_inches="tight")
+    plt.show()
+```
+
+## A4. Named genes across E
+
+```{python}
+#| label: a4
+# The CSV carries both rules: SELECTION (used in the plot) and the manuscript's top-K rule, so
+# a gene the manuscript names but SELECTION drops can be traced to the selection rule.
+a4_by_rule = {rule: T.table_a4(models, NAMED_GENES, rule) for rule in (SELECTION, "a_topk")}
+a4 = a4_by_rule[SELECTION]
+a4_summary = T.summarise_a4(a4)
+a4_both = pd.concat(
+    {rule: T.summarise_a4(t) for rule, t in a4_by_rule.items()}, names=["selection"]
+).reset_index(level=0)
+a4_both.to_csv(out / "emb_sweep_named_genes.csv", index=False)
+pd.concat(a4_by_rule, names=["selection"]).reset_index(level=0).to_csv(
+    out / "emb_sweep_named_genes_per_seed.csv", index=False
+)
+a4_both.pivot_table(index=["dataset", "gene"], columns=["selection", "E"], values="status", aggfunc="first")
+```
+
+```{python}
+#| label: a4-plot
+def plot_named(a4_summary, ds):
+    g = a4_summary[a4_summary.dataset == ds]
+    genes = NAMED_GENES[ds]
+    fig, ax = plt.subplots(figsize=(0.6 * len(ES) + 2.2, 0.32 * len(genes) + 1))
+    for _, r in g.iterrows():
+        x, y = ES.index(r["E"]), genes.index(r["gene"])
+        color = STATUS.get(r["status"], STATUS["none"])
+        ax.scatter(x, y, s=40 + 25 * r["n_seeds"], color=color, edgecolor=INK_2, linewidth=0.4)
+    for status in ("local", "global", "both", "none"):
+        ax.scatter([], [], color=STATUS[status], edgecolor=INK_2, linewidth=0.4, s=80, label=status)
+    ax.set_xticks(range(len(ES)), [f"{E}*" if E == E_STAR[ds] else str(E) for E in ES])
+    ax.set_yticks(range(len(genes)), genes)
+    ax.invert_yaxis()
+    ax.set_xlim(-0.6, len(ES) - 0.4)
+    ax.set_xlabel("embedding dimension E (* = E*)")
+    ax.set_title(f"{LABEL[ds]}\nmost frequent status over seeds; size = seeds", **st.title_kw)
+    ax.legend(**LEGEND_KW)
+    return fig
+
+for ds in DATASETS:
+    fig = plot_named(a4_summary, ds)
+    fig.savefig(out / f"emb_sweep_named_genes_{ds}.png", bbox_inches="tight")
+    plt.show()
+```
+
+# B. Gene-loading stability at E*
+
+## B1. Intersection size across seeds
+
+```{python}
+#| label: b1
+b1 = T.table_b1(models, E_STAR, SELECTION, n_draws=N_NULL_DRAWS)
+b1.to_csv(out / "loading_stability_counts.csv", index=False)
+b1
+```
+
+```{python}
+#| label: b1-plot
+def plot_intersection(b1, ds):
+    fig, ax = plt.subplots(figsize=(3.8, 3))
+    for comp in COMPONENTS:
+        g = b1[(b1.dataset == ds) & (b1.component == comp)]
+        c = COLORS[comp]
+        ax.plot(g["k"], g["obs_mean"], marker="o", color=c, label=f"{comp}, observed")
+        ax.plot(g["k"], g["nullA_mean"], linestyle="--", color=c, label=f"{comp}, null A (uniform)")
+        ax.plot(g["k"], g["nullB_mean"], linestyle=":", color=c, label=f"{comp}, null B (variance)")
+        ax.fill_between(g["k"], g["nullA_q025"], g["nullA_q975"], color=c, alpha=0.12, linewidth=0)
+        ax.fill_between(g["k"], g["nullB_q025"], g["nullB_q975"], color=c, alpha=0.12, linewidth=0)
+    # symlog, not log: the observed and null intersections reach 0 at large k.
+    ax.set_yscale("symlog", linthresh=1)
+    ax.set_ylim(bottom=0)
+    ax.set_xticks(sorted(b1["k"].unique()))
+    ax.set_xlabel("number of seeds k")
+    ax.set_ylabel("|intersection| (mean over seed subsets)")
+    ax.set_title(f"{LABEL[ds]}, E* = {E_STAR[ds]}", **st.title_kw)
+    ax.legend(**LEGEND_KW)
+    return fig
+
+for ds in DATASETS:
+    fig = plot_intersection(b1, ds)
+    fig.savefig(out / f"loading_stability_intersection_{ds}.png", bbox_inches="tight")
+    plt.show()
+```
+
+## B2. Consensus genes
+
+```{python}
+#| label: b2
+b2 = T.table_b2(models, E_STAR, SELECTION, NAMED_GENES, min_seeds=4)
+b2.to_csv(out / "loading_consensus_genes.csv", index=False)
+b2
+```
+
+```{python}
+#| label: b2-plot
+counts = T.table_b_counts(models, E_STAR, SELECTION)
+
+def plot_seed_counts(counts, ds):
+    g = counts[counts.dataset == ds]
+    fig, ax = plt.subplots(figsize=(3.6, 3))
+    width = 0.4
+    for j, comp in enumerate(COMPONENTS):
+        h = g[g.component == comp]
+        ax.bar(h["n_seeds"] + (j - 0.5) * width, h["n_genes"], width=width, color=COLORS[comp], label=comp)
+    ax.set_xticks(sorted(g["n_seeds"].unique()))
+    ax.set_xlabel("selected in exactly n seeds")
+    ax.set_ylabel("number of genes")
+    ax.set_title(f"{LABEL[ds]}, E* = {E_STAR[ds]}", **st.title_kw)
+    ax.legend(**LEGEND_KW)
+    return fig
+
+for ds in DATASETS:
+    fig = plot_seed_counts(counts, ds)
+    fig.savefig(out / f"loading_stability_seed_counts_{ds}.png", bbox_inches="tight")
+    plt.show()
+```
+
+## B3. Genes that switch scale between seeds
+
+```{python}
+#| label: b3
+b3 = T.table_b3(models, E_STAR, SELECTION)
+b3.to_csv(out / "loading_scale_switch.csv", index=False)
+b3
+```
+
+# Values for the text
+
+```{python}
+#| label: values
+def fmt(m, s):
+    return f"{m:.4f} ± {s:.4f}"
+
+for ds in DATASETS:
+    print(f"\n=== {LABEL[ds]} (E* = {E_STAR[ds]}) ===")
+    p = a1[a1.dataset == ds].groupby("E")["val_loss"].agg(["mean", "std"])
+    if E_STAR[ds] in p.index:
+        print(f"val loss at E*: {fmt(*p.loc[E_STAR[ds]])}; range of means over E: "
+              f"{p['mean'].min():.4f} to {p['mean'].max():.4f}")
+    for comp in COMPONENTS:
+        j = a2_summary[(a2_summary.dataset == ds) & (a2_summary.component == comp)]
+        print(f"Jaccard with E*, {comp}: " + "; ".join(
+            f"E={r.E}: {r.jaccard_mean:.2f} (null {r.null_mean:.2f})" for r in j.itertuples()))
+    for r in a3_test[a3_test.dataset == ds].itertuples():
+        print(f"Moran local index E={r.E}: local dims median {r.median_local_index_local_dims:+.3f}, "
+              f"global dims {r.median_local_index_global_dims:+.3f}, MWU p = {r.p_mannwhitney:.3g}")
+    stable = a4_summary[a4_summary.dataset == ds].groupby("gene")["same_status_all_E"].first()
+    print(f"named genes with the same assignment at every E: {int(stable.sum())} of {len(stable)}")
+
+    sizes = {comp: [len(v) for v in T.seed_sets(models, ds, E_STAR[ds], comp, SELECTION).values()] for comp in COMPONENTS}
+    for comp in COMPONENTS:
+        if not sizes[comp]:
+            continue
+        print(f"genes per seed, {comp}: {np.mean(sizes[comp]):.1f} ± {np.std(sizes[comp], ddof=1):.1f}")
+        for k in (len(SEEDS), len(SEEDS) - 1):
+            r = b1[(b1.dataset == ds) & (b1.component == comp) & (b1.k == k)]
+            if len(r):
+                r = r.iloc[0]
+                print(f"  k={k}: observed {r.obs_mean:.2f}, null A {r.nullA_mean:.3f} (P = {r.p_nullA:.3g}), "
+                      f"null B {r.nullB_mean:.3f} (P = {r.p_nullB:.3g})")
+    b2d = b2[(b2.dataset == ds)]
+    print("genes in all seeds: " + "; ".join(
+        f"{c}: {', '.join(b2d[(b2d.component == c) & b2d.in_all_seeds].gene)}" for c in COMPONENTS))
+    print("manuscript genes among genes in >= 4 seeds: " + ", ".join(
+        f"{r.gene} ({r.component}, {r.n_seeds})" for r in b2d[b2d.named_in_manuscript].itertuples()) or "none")
+    sw = b3[b3.dataset == ds]
+    if len(sw):
+        r = sw.iloc[0]
+        print(f"genes switching scale between seeds: {r.n_genes_switching} of {r.n_genes_selected_any} "
+              f"({r.frac_switching:.1%})")
+```

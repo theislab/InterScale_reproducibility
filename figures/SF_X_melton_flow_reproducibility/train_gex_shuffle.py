@@ -227,13 +227,13 @@ def level_flows(model, adata, data_cols):
         result = model.get_model_output(adata)
 
     flows = {}
-    for condition_key in (data_cols["condition"], None):
+    for condition_key in (data_cols["condition_key"], None):
         flows.update(
             compute_hierarchical_net_flow(
                 result,
                 window_key=data_cols["window_key"],
-                sample_key=data_cols["sample"],
-                cell_type_col=data_cols["cell_type"],
+                sample_key=data_cols["sample_key"],
+                cell_type_col=data_cols["cell_type_key"],
                 condition_key=condition_key,
                 compute_net=True,
             )

@@ -196,6 +196,10 @@ class ReproConfig:
         self.data_path = data_path
         self.data_cfg = yaml.safe_load(data_path.read_text()) if data_path.is_file() else {}
 
+        paths_path = self.repo_root / "config_files" / "paths.yml"
+        self.paths_path = paths_path
+        self.paths_cfg = yaml.safe_load(paths_path.read_text()) if paths_path.is_file() else {}
+
     # -- styling -----------------------------------------------------------------------------
 
     @property
@@ -300,6 +304,28 @@ class ReproConfig:
             raise KeyError(f"no data config for '{key}' in {self.data_path}. It has: {', '.join(sorted(by_dataset))}")
         return dict(by_dataset[key])
 
+    def path(self, name, must_exist=True):
+        """One cluster path from ``config_files/paths.yml``, by its key under ``paths:``.
+
+        For the roots that neither the dataset registry nor ``sweeps.yml`` records. Dataset h5ads
+        are not among them: those resolve through the registry, via :meth:`dataset_path`.
+
+        Parameters
+        ----------
+        name
+            The key under ``paths:``.
+        must_exist
+            Raise when the path is not on this filesystem. On by default, because the failure a
+            missing root causes otherwise surfaces far from here.
+        """
+        by_name = self.paths_cfg.get("paths") or {}
+        if name not in by_name:
+            raise KeyError(f"no path '{name}' in {self.paths_path}. It has: {', '.join(sorted(by_name))}")
+        resolved = Path(by_name[name])
+        if must_exist and not resolved.exists():
+            raise FileNotFoundError(f"path '{name}' in {self.paths_path} does not exist: {resolved}")
+        return resolved
+
     @property
     def wandb_entity(self):
         """The wandb entity the sweeps belong to."""
@@ -309,6 +335,10 @@ class ReproConfig:
     def wandb_project(self):
         """The wandb project the sweeps belong to."""
         return self.sweeps.get("project")
+
+    def wandb_project_for(self, dataset):
+        """The wandb project holding ``dataset``'s sweeps: its ``projects:`` entry, else ``project``."""
+        return (self.sweeps.get("projects") or {}).get(self.canonical(dataset), self.wandb_project)
 
     @property
     def artifact_cache(self):

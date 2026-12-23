@@ -22,9 +22,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-import matplotlib as mpl
-import numpy as np
 import yaml
+
+import numpy as np
+
+import matplotlib as mpl
 
 # Neutral ink/grid greys. Not in config.yml -- they are figure furniture rather than data colours,
 # and keeping them here avoids every script inventing its own.
@@ -41,8 +43,10 @@ class FigureStyle:
             base = Path(base_dir_repo or os.environ.get("BASE_DIR_REPO", "."))
             # Accept either the repo root or its parent, since notebooks set BASE_DIR_REPO to the
             # directory *containing* InterScale_reproducibility.
-            for candidate in (base / "figures" / "config.yml",
-                              base / "InterScale_reproducibility" / "figures" / "config.yml"):
+            for candidate in (
+                base / "figures" / "config.yml",
+                base / "InterScale_reproducibility" / "figures" / "config.yml",
+            ):
                 if candidate.is_file():
                     config_path = candidate
                     break
@@ -65,6 +69,7 @@ class FigureStyle:
     # -- rcParams ----------------------------------------------------------------------------
 
     def apply(self):
+        """Write `plot_configs.general` into rcParams, and return self so it chains."""
         g = self.general
         mpl.rcParams.update(
             {
@@ -116,33 +121,56 @@ class FigureStyle:
 
     @property
     def title_kw(self):
-        return {"fontsize": self.general["title_fontsize"],
-                "fontweight": self.general["title_fontweight"]}
+        """Size and weight for a title, for the call sites that set one explicitly."""
+        return {"fontsize": self.general["title_fontsize"], "fontweight": self.general["title_fontweight"]}
 
     @property
     def legend_kw(self):
-        """matplotlib has no rcParam for legend text weight, so it is passed explicitly."""
-        return {"frameon": False,
-                "prop": {"size": self.general["legend_fontsize"],
-                         "weight": self.general["legend_fontweight"]},
-                "title_fontproperties": {"size": self.general["legend_fontsize"],
-                                         "weight": self.general["legend_fontweight"]}}
+        """Legend keywords: matplotlib has no rcParam for legend text weight."""
+        return {
+            "frameon": False,
+            "prop": {"size": self.general["legend_fontsize"], "weight": self.general["legend_fontweight"]},
+            "title_fontproperties": {
+                "size": self.general["legend_fontsize"],
+                "weight": self.general["legend_fontweight"],
+            },
+        }
 
     # -- colours ------------------------------------------------------------------------------
 
     @property
     def continuous_cmap(self):
+        """Colormap for an unsigned quantity, e.g. expression."""
         return self.palettes.get("continuous", self.general["cmap"])
 
     @property
     def divergent_cmap(self):
+        """Colormap for a signed quantity: the sliding-window and coverage panels."""
         return self.palettes.get("divergent", "bwr")
+
+    @property
+    def attention_cmap(self):
+        """Divergent map for an attention or net-flow matrix, signed and centred on zero.
+
+        Shared by the label-permutation panels and the GEX-shuffling grids so the two read as one
+        figure. Falls back to `divergent_muted`, then `divergent`, for a config predating the key.
+        """
+        return self.palettes.get("divergent_attention", self.palettes.get("divergent_muted", self.divergent_cmap))
+
+    @property
+    def loadings_cmap(self):
+        """Divergent map for signed loadings, and for anything read beside them.
+
+        Its own key because `divergent` is bwr, which drives the sliding-window and coverage
+        panels; the loading heatmaps are BrBG_r. Falls back to `divergent` for a config that
+        predates the key.
+        """
+        return self.palettes.get("divergent_loadings", self.divergent_cmap)
 
     def palette(self, name):
         """A named palette from config.yml, e.g. 'melton25', 'Models', 'Condition_pancreas'."""
         if name not in self.palettes:
-            raise KeyError(f"no palette '{name}' in {self.config_path}; "
-                           f"available: {sorted(self.palettes)}")
+            raise KeyError(f"no palette '{name}' in {self.config_path}; " f"available: {sorted(self.palettes)}")
         return self.palettes[name]
 
     def cell_types(self, dataset, keys=None):
@@ -169,8 +197,10 @@ class FigureStyle:
         return [cm(x) for x in (np.linspace(lo, hi, n) if n > 1 else [0.5])]
 
     def zones(self, dataset="legnini23", order=None):
-        """SHH ring colours. config.yml numbers ring_1 as FURTHEST from the source and ring_4 as
-        closest, so a zone list ordered by increasing distance maps to ring_4 ... ring_1.
+        """SHH ring colours, closest ring first.
+
+        config.yml numbers ring_1 as FURTHEST from the source and ring_4 as closest, so a zone
+        list ordered by increasing distance maps to ring_4 ... ring_1.
         """
         pal = self.palette(dataset)
         rings = [pal[f"ring_{i}"] for i in (4, 3, 2, 1)]  # closest -> furthest

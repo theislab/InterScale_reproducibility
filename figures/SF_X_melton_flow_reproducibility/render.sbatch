@@ -4,7 +4,7 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=100G
 #SBATCH --gres=gpu:1
-#SBATCH --time=8:00:00
+#SBATCH --time=4:00:00
 #SBATCH --partition=gpu_p
 #SBATCH --qos=gpu_normal
 #SBATCH --nice=10000
@@ -18,8 +18,12 @@ set -euo pipefail
 #   sbatch figures/SF_X_melton_flow_reproducibility/render.sbatch
 #
 # WHY A JOB AND NOT `quarto render` ON THE LOGIN NODE. The setup cell loads the sweep model and
-# runs inference over all 386,727 cells, and the label section recomputes the null from 100
-# within-window shuffles. That is GPU work and tens of GB of RAM.
+# runs inference over all 386,727 cells, and the label section recomputes the null from the
+# notebook's n_permutations within-window shuffles. That is GPU work and tens of GB of RAM.
+#
+# WHY 4h. The label null dominates the render: 100 shuffles take about 40 minutes, and the rest
+# of the notebook adds five. Raise this if the notebook's n_permutations goes up -- at 1000 it
+# needs roughly 7 hours.
 #
 # WHY A KERNEL OF ITS OWN. The .qmd names the kernel `interscale-repro`, which is the mamba env
 # `plots`: it has seaborn and anndata but no torch, no interscale and no scanpy, so it cannot run
